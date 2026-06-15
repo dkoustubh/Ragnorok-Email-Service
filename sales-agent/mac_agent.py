@@ -61,9 +61,29 @@ def get_recent_emails() -> list[dict]:
                 set msgSender to sender of msg
                 set msgAddr to address of msgSender
                 set msgName to name of msgSender
-                set msgDate to (time received of msg) as string
+                set msgDate to time received of msg
+                set y to (year of msgDate) as integer
+                set m to (month of msgDate) as integer
+                set d to (day of msgDate) as integer
+                set t to time of msgDate
+                set hh to (t div 3600)
+                set mm to (t mod 3600) div 60
+                set ss to (t mod 60)
                 
-                set outputText to outputText & msgId & "||" & msgSub & "||" & msgName & " <" & msgAddr & ">||" & msgDate & "\n"
+                set mStr to m as string
+                if (count of mStr) is 1 then set mStr to "0" & mStr
+                set dStr to d as string
+                if (count of dStr) is 1 then set dStr to "0" & dStr
+                set hhStr to hh as string
+                if (count of hhStr) is 1 then set hhStr to "0" & hhStr
+                set mmStr to mm as string
+                if (count of mmStr) is 1 then set mmStr to "0" & mmStr
+                set ssStr to ss as string
+                if (count of ssStr) is 1 then set ssStr to "0" & ssStr
+                
+                set msgDateStr to (y as string) & "-" & mStr & "-" & dStr & " " & hhStr & ":" & mmStr & ":" & ssStr
+                
+                set outputText to outputText & msgId & "||" & msgSub & "||" & msgName & " <" & msgAddr & ">||" & msgDateStr & "\n"
             end repeat
             return outputText
         on error errMsg
