@@ -42,19 +42,23 @@ def get_recent_emails() -> list[dict]:
     applescript = """
     tell application "Microsoft Outlook"
         try
-            set mailFolder to inbox
+            set exAccs to every exchange account
+            if (count of exAccs) is 0 then
+                return "ERROR|No Exchange accounts found."
+            end if
+            set targetAcc to item 1 of exAccs
+            set mailFolder to folder "Inbox" of targetAcc
             set msgList to every message of mailFolder
             set totalCount to count of msgList
             if totalCount is 0 then
                 return ""
             end if
             
-            set maxIdx to totalCount
-            set minIdx to totalCount - 49
-            if minIdx < 1 then set minIdx to 1
+            set maxIdx to 50
+            if totalCount < maxIdx then set maxIdx to totalCount
             
             set outputText to ""
-            repeat with i from maxIdx to minIdx by -1
+            repeat with i from 1 to maxIdx
                 set msg to item i of msgList
                 set msgId to id of msg
                 set msgSub to subject of msg
