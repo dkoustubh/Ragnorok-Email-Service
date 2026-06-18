@@ -6,7 +6,7 @@ echo [Ragnarok] Checking Python installation...
 
 :: Try running default python from PATH
 set "PYTHON_CMD=python"
-%PYTHON_CMD% --version >nul 2>&1
+%PYTHON_CMD% -c "import sys" >nul 2>&1
 if %errorlevel% equ 0 goto python_found
 
 :: Check common default User AppData Python paths
@@ -50,7 +50,7 @@ if exist "%USERPROFILE%\AppData\Local\Programs\Python\Python310\python.exe" (
     goto python_found
 )
 
-%PYTHON_CMD% --version >nul 2>&1
+%PYTHON_CMD% -c "import sys" >nul 2>&1
 if %errorlevel% neq 0 (
     echo [ERROR] Python installation completed but python command could not be located.
     echo Please restart this terminal or install Python 3.10 manually.
@@ -68,16 +68,23 @@ if not exist ".env" (
 )
 
 :: Create virtual environment if not exists
-if not exist "venv" (
+if not exist "venv\Scripts\python.exe" (
     echo [Ragnarok] Creating virtual environment...
+    if exist "venv" rd /s /q venv
     "%PYTHON_CMD%" -m venv venv
 )
 
 echo [Ragnarok] Installing/updating dependencies...
+if not exist "venv\Scripts\pip.exe" (
+    echo [ERROR] Virtual environment scripts are missing. Try running this script as Administrator.
+    pause
+    exit /b 1
+)
 venv\Scripts\pip install --upgrade pip
 venv\Scripts\pip install -r requirements.txt
 
 echo [Ragnarok] Starting Sales Agent daemon...
 venv\Scripts\python main.py
+
 
 pause

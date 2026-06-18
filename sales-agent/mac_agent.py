@@ -39,6 +39,8 @@ def run_applescript(script: str) -> str:
 
 def get_recent_emails() -> list[dict]:
     """Retrieve metadata of the latest 50 inbox emails from Outlook via AppleScript."""
+    monitored_email = settings.MONITORED_EMAIL.strip().lower()
+    
     applescript = """
     tell application "Microsoft Outlook"
         try
@@ -46,7 +48,24 @@ def get_recent_emails() -> list[dict]:
             if (count of exAccs) is 0 then
                 return "ERROR|No Exchange accounts found."
             end if
-            set targetAcc to item 1 of exAccs
+            
+            set targetAcc to ""
+            set monitoredEmail to "{monitored_email}"
+            
+            if monitoredEmail is not "" then
+                repeat with acc in exAccs
+                    set accEmail to email address of acc
+                    if accEmail contains monitoredEmail then
+                        set targetAcc to acc
+                        exit repeat
+                    end if
+                end repeat
+            end if
+            
+            if targetAcc is "" then
+                set targetAcc to item 1 of exAccs
+            end if
+            
             set mailFolder to folder "Inbox" of targetAcc
             set msgList to every message of mailFolder
             set totalCount to count of msgList
@@ -95,7 +114,7 @@ def get_recent_emails() -> list[dict]:
         end try
     end tell
     """
-    out = run_applescript(applescript)
+    out = run_applescript(applescript.replace("{monitored_email}", monitored_email))
     if out.startswith("ERROR"):
         logger.error(f"Outlook AppleScript error: {out}")
         return []
@@ -142,7 +161,7 @@ def download_attachments_applescript(msg_id: str, temp_dir: str) -> list[str]:
             repeat with att in attList
                 set attName to name of att
                 set posixPath to "{temp_dir}/" & attName
-                save att in posixPath
+                save att in POSIX file posixPath
                 copy posixPath to end of savedFiles
             end repeat
             return "SUCCESS"
@@ -158,6 +177,13 @@ def download_attachments_applescript(msg_id: str, temp_dir: str) -> list[str]:
     return os.listdir(temp_dir)
 
 
+# ANSI Colors
+GREEN = "\033[32m"
+RED = "\033[31m"
+YELLOW = "\033[33m"
+RESET = "\033[0m"
+
+
 def process_and_upload(email_meta: dict) -> bool:
     """Fetch details, detect RFQ, and upload to the central server."""
     msg_id = email_meta["id"]
@@ -167,13 +193,8 @@ def process_and_upload(email_meta: dict) -> bool:
     
     body = fetch_email_body(msg_id)
     
-    if not is_rfq_email(subject, body):
-        # Mark as non-RFQ to deduplicate
-        mark_processed(msg_id, subject, sender, forwarded=False)
-        return False
-        
-    logger.info(f"RFQ Detected on Mac Outlook: {subject} from {sender}")
-    print(f"🟡 Found RFQ: '{subject}' from {sender}")
+    logger.info(f"Ingesting Email on Mac Outlook: {subject} from {sender}")
+    print(f"{YELLOW}●{RESET} Found Email: '{subject}' from {sender}")
     
     # Process attachments
     files = []
@@ -194,20 +215,21 @@ def process_and_upload(email_meta: dict) -> bool:
             "subject": subject,
             "date": date_str,
             "body": body,
+            "recipient": settings.MONITORED_EMAIL,
         }
         
         try:
             res = requests.post(settings.API_INGEST_URL, data=data, files=files, timeout=60)
             if res.status_code == 200:
                 logger.info(f"Successfully uploaded RFQ to Central Server: {subject}")
-                print(f"🟢 Uploaded: '{subject}' to Central Server.")
+                print(f"{GREEN}●{RESET} Uploaded: '{subject}' to Central Server.")
                 uploaded = True
             else:
                 logger.error(f"API upload failed with status {res.status_code}: {res.text}")
-                print(f"🔴 Upload failed (HTTP {res.status_code})")
+                print(f"{RED}●{RESET} Upload failed (HTTP {res.status_code})")
         except Exception as e:
             logger.error(f"Request to Central Server failed: {e}")
-            print(f"🔴 Connection to Central Server failed: {e}")
+            print(f"{RED}●{RESET} Connection to Central Server failed: {e}")
             
     # Mark in deduplication database
     mark_processed(msg_id, subject, sender, forwarded=uploaded)

@@ -36,13 +36,30 @@ async def lifespan(app: FastAPI):
     logger.info("Server shutting down")
 
 
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
 app = FastAPI(
     title="Ragnarok Central Server",
     version="1.0.0",
     description="RFQ Email Processing & Storage Server",
     lifespan=lifespan,
 )
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc):
+    logger.error(f"Validation error details: {exc.errors()}")
+    return JSONResponse(
+        status_code=422,
+        content={"detail": exc.errors()}
+    )
+
 app.include_router(router)
+
+
+@app.get("/healthz", tags=["system"])
+async def healthz():
+    return {"status": "ok"}
 
 
 if __name__ == "__main__":

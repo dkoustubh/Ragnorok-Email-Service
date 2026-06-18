@@ -1,22 +1,6 @@
 version: '3.8'
 
 services:
-  # RabbitMQ Message Broker
-  rabbitmq:
-    image: rabbitmq:3-management-alpine
-    container_name: ragnarok_rabbitmq
-    ports:
-      - "5672:5672"
-      - "15672:15672" # Management UI
-    environment:
-      - RABBITMQ_DEFAULT_USER=guest
-      - RABBITMQ_DEFAULT_PASS=guest
-    volumes:
-      - rabbitmq_data:/var/lib/rabbitmq
-    networks:
-      - ragnarok_net
-    restart: always
-
   # FastAPI Server instances
   web:
     build: .
@@ -25,15 +9,13 @@ services:
       - .env
     environment:
       - DB_HOST=host.docker.internal # Connect to Postgres on host machine
-      - RABBITMQ_HOST=rabbitmq
+      - RABBITMQ_HOST=host.docker.internal # Connect to standalone RabbitMQ container on host
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
       - ragnarok_net
     volumes:
       - ./credentials:/app/credentials
-    depends_on:
-      - rabbitmq
     restart: always
 
   # Background Worker (RabbitMQ Consumer)
@@ -45,15 +27,13 @@ services:
       - .env
     environment:
       - DB_HOST=host.docker.internal # Connect to Postgres on host machine
-      - RABBITMQ_HOST=rabbitmq
+      - RABBITMQ_HOST=host.docker.internal # Connect to standalone RabbitMQ container on host
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
       - ragnarok_net
     volumes:
       - ./credentials:/app/credentials
-    depends_on:
-      - rabbitmq
     restart: always
 
   # Nginx Load Balancer / Reverse Proxy
@@ -73,6 +53,3 @@ services:
 networks:
   ragnarok_net:
     driver: bridge
-
-volumes:
-  rabbitmq_data:

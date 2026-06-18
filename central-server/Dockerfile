@@ -1,4 +1,4 @@
-FROM python:3.10-slim
+FROM python:3.13-slim
 
 WORKDIR /app
 
@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
+COPY rabbitmq_python_package-0.1.0-py3-none-any.whl .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .

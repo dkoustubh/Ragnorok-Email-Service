@@ -1,109 +1,141 @@
 # ⚡ Ragnarok Email Service
 
-> Production-ready **RFQ (Request for Quotation)** email processing system — automatically detects, forwards, and archives RFQ emails from sales teams into a structured repository.
+> Production-ready, high-performance **RFQ (Request for Quotation)** email ingestion and processing system. Dynamically captures RFQ emails from sales clients, routes them asynchronously via **RabbitMQ**, persists them to a central **PostgreSQL** registry, archives attachments on a **remote NAS**, and broadcasts generated registry IDs for downstream service triggers.
 
 ---
 
 ## 📋 Table of Contents
 
-- [Overview](#overview)
 - [System Architecture](#system-architecture)
-- [Project Flowchart](#project-flowchart)
+- [Project Flowcharts](#project-flowcharts)
+  - [End-to-End Ingestion Flow](#end-to-end-ingestion-flow)
+  - [RFQ Fuzzy Detection Logic](#rfq-fuzzy-detection-logic)
 - [Component Details](#component-details)
 - [Folder Structure](#folder-structure)
-- [How to Run](#how-to-run)
-- [API Reference](#api-reference)
-- [Configuration](#configuration)
-- [Building the EXE](#building-the-exe)
-- [Storage Format](#storage-format)
-- [Future Roadmap](#future-roadmap)
 - [Tech Stack](#tech-stack)
-
----
-
-## Overview
-
-Ragnarok Email Service consists of **two independent components** that work together:
-
-| Component | Runs On | Purpose |
-|-----------|---------|---------|
-| **Sales Agent** | Windows PCs (Sales Team) | Monitors Outlook, detects RFQ emails, forwards them |
-| **Central Server** | Cloud / Office Server | Receives forwarded emails, stores them in structured folders |
+- [How to Clone and Run](#how-to-clone-and-run)
+  - [Step 1: Clone the Repository](#step-1-clone-the-repository)
+  - [Step 2: Setup and Deploy Central Server (Docker Compose)](#step-2-setup-and-deploy-central-server-docker-compose)
+  - [Step 3: Setup and Run Client Agent (E_Service)](#step-3-setup-and-run-client-agent-e_service)
+- [Developer API Reference](#developer-api-reference)
+- [Database Schema & Storage Format](#database-schema--storage-format)
 
 ---
 
 ## System Architecture
 
+The Ragnarok Email Service uses a decoupled, event-driven architecture designed to handle concurrent ingestion bursts and guarantee message delivery even during database or network failures.
+
 ```mermaid
-graph LR
-    subgraph Sales_PCs["🖥️ Sales PCs (Windows)"]
-        OL["📧 Outlook Inbox"]
-        SA["⚡ Sales Agent EXE"]
-        DB["🗄️ SQLite DB<br/>(Dedup Tracker)"]
+graph TD
+    subgraph Client_PCs["🖥️ Client / Sales PCs (Windows, macOS, Linux)"]
+        OL["📧 Outlook Desktop / IMAP Server Inbox"]
+        SA["⚡ E_Service / Sales Agent Client"]
+        LDB["🗄️ Local SQLite DB (Dedup Tracker)"]
     end
 
-    subgraph Central["🌐 Central Server"]
-        GM["📬 Gmail API"]
-        EP["⚙️ Email Processor"]
-        SS["📁 Storage Service"]
-        API["🔌 FastAPI"]
-        FS["💾 Filesystem<br/>(Structured Folders)"]
+    subgraph Central_Server_Stack["🌐 Central Production Server (192.168.11.86)"]
+        NG["🛡️ Nginx Reverse Proxy (Port 80)"]
+        
+        subgraph Web_App_Cluster["FastAPI Web Clusters"]
+            API1["FastAPI Instance #1"]
+            API2["FastAPI Instance #2"]
+            API3["FastAPI Instance #3"]
+        end
+        
+        RMQ["🐇 RabbitMQ Queue (email_queue)"]
+        WK["⚙️ Async Python Worker"]
+        
+        DB["🐘 PostgreSQL Database (BYTEA attachments)"]
+        NAS["💾 Remote NAS Server (WebDAV Backup on Port 3000)"]
+        
+        DOC_Q["📥 RabbitMQ Downstream Queue (documents)"]
     end
 
-    OL -->|"Read emails"| SA
-    SA -->|"Detect RFQ<br/>(Keywords + Fuzzy)"| SA
-    SA -->|"Track processed"| DB
-    SA -->|"Forward RFQ email"| GM
-    GM -->|"Poll unread"| EP
-    EP -->|"Parse & extract"| SS
-    SS -->|"Save body + attachments"| FS
-    API -->|"Trigger fetch"| EP
-
-    style Sales_PCs fill:#1a1a2e,stroke:#e94560,color:#fff
-    style Central fill:#0f3460,stroke:#00d2ff,color:#fff
+    OL -->|"Scan Inbox"| SA
+    SA -->|"Check Duplicates"| LDB
+    SA -->|"Form POST Request"| NG
+    NG -->|"Load Balance"| Web_App_Cluster
+    Web_App_Cluster -->|"Base64 Encodes & Publishes"| RMQ
+    RMQ -->|"Fair Dispatch (prefetch=1)"| WK
+    WK -->|"Saves Metadata & Blobs"| DB
+    WK -->|"Backup files"| NAS
+    WK -->|"Publish email_table_id"| DOC_Q
+    
+    style Client_PCs fill:#111,stroke:#6c5ce7,stroke-width:2px,color:#fff
+    style Central_Server_Stack fill:#111,stroke:#00cec9,stroke-width:2px,color:#fff
+    style Web_App_Cluster fill:#222,stroke:#0984e3,stroke-width:1px,color:#fff
+    style SA fill:#6c5ce7,stroke:#fff,color:#fff
+    style NG fill:#fdcb6e,stroke:#fff,color:#000
+    style RMQ fill:#e17055,stroke:#fff,color:#fff
+    style WK fill:#00b894,stroke:#fff,color:#fff
+    style DB fill:#0984e3,stroke:#fff,color:#fff
+    style NAS fill:#2d3436,stroke:#fff,color:#fff
+    style DOC_Q fill:#d63031,stroke:#fff,color:#fff
 ```
 
 ---
 
-## Project Flowchart
+## Project Flowcharts
 
-### End-to-End Data Flow
+### End-to-End Ingestion Flow
+
+The pipeline uses non-blocking HTTP ingestion, message persistence, async database writing, and automatic RabbitMQ connection recovery if the downstream broker goes offline:
 
 ```mermaid
 flowchart TD
-    START(["🚀 System Start"]) --> SA_INIT["Sales Agent Initializes<br/>• Load .env config<br/>• Init SQLite DB<br/>• Connect to Outlook"]
-    START --> CS_INIT["Central Server Starts<br/>• Load .env config<br/>• Auth Gmail OAuth2<br/>• Start FastAPI + Poller"]
+    START(["🚀 System Launch"]) --> SA_START["Sales/Client Agent Starts"]
+    START --> CS_START["Central Docker Services Boot up"]
 
-    SA_INIT --> SA_LOOP["⏰ Polling Loop<br/>(Every 60 seconds)"]
-    SA_LOOP --> SCAN["Scan Outlook Inbox<br/>(Latest 50 emails)"]
-    SCAN --> DEDUP{"Already<br/>processed?"}
-    DEDUP -->|"Yes"| SKIP["Skip email"]
-    SKIP --> SA_LOOP
-    DEDUP -->|"No"| DETECT{"RFQ<br/>Detected?"}
-    DETECT -->|"No"| MARK_SKIP["Mark as processed<br/>(not forwarded)"]
-    MARK_SKIP --> SA_LOOP
-    DETECT -->|"Yes ✅"| FWD["📤 Forward email to<br/>atsit17@gmail.com"]
-    FWD --> MARK_FWD["Mark as processed<br/>(forwarded = true)"]
-    MARK_FWD --> SA_LOOP
+    subgraph Client_Agent_Flow["Client / Sales Agent Loop"]
+        SA_START --> SA_LOAD["Load .env Config & Initialize SQLite DB"]
+        SA_LOAD --> SA_LOOP["⏰ Scan Loop (Every N Seconds)"]
+        SA_LOOP --> READ_MAIL["Retrieve emails (Outlook COM or IMAP)"]
+        READ_MAIL --> DEDUP{"Check local SQLite:<br/>Already processed?"}
+        DEDUP -->|"Yes"| SKIP["Skip Email"]
+        SKIP --> SA_LOOP
+        
+        DEDUP -->|"No"| DETECT{"RFQ Detected?<br/>(Keywords + Fuzzy rapidfuzz)"}
+        DETECT -->|"No"| MARK_SKIP["Insert into SQLite<br/>(status = skipped)"]
+        MARK_SKIP --> SA_LOOP
+        
+        DETECT -->|"Yes"| SUBMIT["📤 HTTP POST Multipart Form to<br/>/api/v1/emails/submit"]
+        SUBMIT --> CHECK_RESP{"API response status?"}
+        CHECK_RESP -->|"Success (queued)"| MARK_SENT["Insert into SQLite<br/>(status = forwarded)"]
+        CHECK_RESP -->|"Failed"| RETRY["Retry on Next Loop"]
+        MARK_SENT --> SA_LOOP
+        RETRY --> SA_LOOP
+    end
 
-    CS_INIT --> CS_LOOP["⏰ Polling Loop<br/>(Every 120 seconds)"]
-    CS_LOOP --> GMAIL["📬 Fetch unread emails<br/>from Gmail API"]
-    GMAIL --> PARSE["Parse email:<br/>• Subject, Sender, Date<br/>• Body text<br/>• Attachments"]
-    PARSE --> EXTRACT["Extract sender info:<br/>• Company (from domain)<br/>• Person (from name)"]
-    EXTRACT --> STORE["💾 Create folder structure:<br/>Company/Person/Timestamp/"]
-    STORE --> SAVE_BODY["Save Mail Body/<br/>• body.txt<br/>• body.json"]
-    SAVE_BODY --> SAVE_ATT["Save Attachments/<br/>• All files preserved"]
-    SAVE_ATT --> READ["Mark email as read"]
-    READ --> CS_LOOP
-
-    style START fill:#e94560,stroke:#fff,color:#fff
-    style FWD fill:#00d2ff,stroke:#fff,color:#000
-    style STORE fill:#0f3460,stroke:#00d2ff,color:#fff
-    style DETECT fill:#533483,stroke:#fff,color:#fff
-    style DEDUP fill:#533483,stroke:#fff,color:#fff
+    subgraph Central_Server_Flow["Central Server Async Architecture"]
+        CS_START --> API_LISTEN["FastAPI listens on Port 8000 via Nginx"]
+        CS_START --> WORKER_LISTEN["Python Worker starts consuming email_queue"]
+        
+        SUBMIT -.->|"Ingest Request"| API_LISTEN
+        API_LISTEN -->|"Read Form & Files"| BASE64["Base64 encode attachments"]
+        BASE64 -->|"Publish persistent task"| RMQ_PUSH["Push to RabbitMQ email_queue"]
+        RMQ_PUSH -->|"Fast Response"| SUBMIT
+        
+        WORKER_LISTEN -->|"Consume Task"| DECODE["Decode attachment base64 bytes"]
+        DECODE -->|"Upload attachments"| NAS_UPLOAD["Backup to Remote NAS (WebDAV)"]
+        NAS_UPLOAD -->|"Write metadata + binaries"| PG_SAVE["Save to PostgreSQL (BYTEA blobs)"]
+        
+        PG_SAVE --> CHECK_DB{"DB Write Success?"}
+        CHECK_DB -->|"No"| REQUEUE["Retry later (no basic_ack)"]
+        CHECK_DB -->|"Yes"| PUB_DOC["Publish email_table_id to documents queue"]
+        PUB_DOC --> ACK["Send basic_ack to RabbitMQ"]
+        
+        style SUBMIT fill:#6c5ce7,stroke:#fff,color:#fff
+        style API_LISTEN fill:#00cec9,stroke:#fff,color:#fff
+        style RMQ_PUSH fill:#e17055,stroke:#fff,color:#fff
+        style WORKER_LISTEN fill:#00b894,stroke:#fff,color:#fff
+        style PG_SAVE fill:#0984e3,stroke:#fff,color:#fff
+    end
 ```
 
-### RFQ Detection Logic
+### RFQ Fuzzy Detection Logic
+
+To match subject lines and bodies accurately without missing edge cases, the detection engine combines exact keyword matching and fuzzy string matching:
 
 ```mermaid
 flowchart LR
@@ -118,32 +150,26 @@ flowchart LR
     style NOT fill:#e94560,stroke:#fff,color:#fff
 ```
 
-**Keywords scanned:** `rfq`, `request for quotation`, `request for quote`, `quotation request`, `price inquiry`, `price enquiry`, `quote request`, `bid request`, `tender`
+**Monitored Keywords:** `rfq`, `request for quotation`, `request for quote`, `quotation request`, `price inquiry`, `price enquiry`, `quote request`, `bid request`, `tender`
 
 ---
 
 ## Component Details
 
-### 1. Sales Agent
+### 1. Client / Sales Agent (`sales-agent` & `E_Service`)
 
-| Module | File | Responsibility |
-|--------|------|----------------|
-| **Entry Point** | `main.py` | Polling loop, orchestration, logging setup |
-| **Outlook Client** | `services/outlook_client.py` | COM automation — read inbox, extract data, forward |
-| **RFQ Detector** | `services/rfq_detector.py` | Keyword matching + RapidFuzz fuzzy matching |
-| **Database** | `database/repository.py` | SQLite with WAL mode — dedup tracking |
-| **Config** | `config/settings.py` | Loads `.env`, provides typed settings |
+- **Outlook COM Client**: Bridges with local Microsoft Outlook Desktop to read the inbox natively.
+- **Cross-Platform IMAP Client**: Directly connects to Office 365 or Gmail via SSL protocols to run on Linux and macOS without Outlook.
+- **SQLite Local Repository**: Local datastore using WAL mode to log processed messages and prevent redundant submissions.
+- **Interactive Telemetry TUI**: An advanced dashboard showcasing connection diagnostics, check-lists, ingestion metrics, and live log streaming.
 
-### 2. Central Server
+### 2. Central Server (`central-server`)
 
-| Module | File | Responsibility |
-|--------|------|----------------|
-| **Entry Point** | `main.py` | FastAPI app + async background email poller |
-| **Gmail Client** | `services/gmail_client.py` | OAuth2 auth, fetch messages, download attachments |
-| **Storage Service** | `services/storage_service.py` | Structured folder creation, file writing |
-| **Email Processor** | `services/email_processor.py` | Orchestrates: Gmail → parse → store → mark read |
-| **API Routes** | `app/routes.py` | REST endpoints for health check & manual triggers |
-| **Config** | `app/config.py` | Loads `.env`, provides typed settings |
+- **FastAPI Ingest API**: Receives HTTP multipart forms from agents, serializes attachment files, and submits them to RabbitMQ.
+- **RabbitMQ Broker**: Distributes persistent tasks to workers via a fair dispatch queue.
+- **Worker Daemon**: Deconstructs base64 emails, backups to NAS, stores primary registry records to Postgres, and propagates completion events.
+- **PostgreSQL Database**: Serves as the central registry, saving metadata and full binary attachment files (`BYTEA`) directly.
+- **NAS Backup**: WebDAV helper uploading raw directories for offline backup.
 
 ---
 
@@ -152,54 +178,74 @@ flowchart LR
 ```
 Ragnarok Email Service/
 │
-├── 📄 README.md
-├── 📄 .gitignore
+├── 📄 README.md                        # Documentation and Setup instructions
+├── 📄 .gitignore                       # Ignored credentials, env, and database files
+├── 📦 E_Service.zip                    # Distribution archive of the client agent
 │
-├── 📂 sales-agent/                    # Component 1: Windows EXE
-│   ├── main.py                        # Entry point — polling loop
-│   ├── requirements.txt               # Python dependencies
-│   ├── .env.example                   # Config template
-│   ├── 📂 config/
-│   │   └── settings.py                # Environment config loader
+├── 📂 E_Service/                       # Lightweight Client Agent (Distribution copy)
+│   ├── main.py                        # Client polling loop & TUI
+│   ├── outlook_client.py              # COM & IMAP email fetching
+│   ├── repository.py                  # Local SQLite tracker
+│   ├── settings.py                    # Environment settings loader
+│   ├── requirements.txt               # Dependencies
+│   └── run_agent.bat                  # Auto-bootstrap batch script
+│
+├── 📂 sales-agent/                    # Core Client Agent (Development copy)
+│   ├── main.py                        # Entry point
+│   ├── requirements.txt               # Dependencies
+│   ├── .env.example                   # Client config template
 │   ├── 📂 services/
-│   │   ├── outlook_client.py          # Outlook COM automation
-│   │   └── rfq_detector.py            # RFQ keyword + fuzzy detection
+│   │   ├── outlook_client.py          # COM & IMAP clients
+│   │   └── tui.py                     # Rich telemetry UI terminal view
 │   ├── 📂 database/
-│   │   └── repository.py              # SQLite dedup repository
-│   ├── 📂 build/
-│   │   └── sales_agent.spec           # PyInstaller build spec
-│   └── 📂 logs/                       # Runtime logs (auto-created)
+│   │   └── repository.py              # SQLite wrapper
+│   ├── build_exe.bat                  # Compiles pyinstaller executable
+│   └── run_agent.bat                  # Bootstrap batch script
 │
-├── 📂 central-server/                 # Component 2: FastAPI Server
-│   ├── main.py                        # Entry point — FastAPI + poller
-│   ├── requirements.txt               # Python dependencies
-│   ├── .env.example                   # Config template
+├── 📂 central-server/                 # Central Server Components
+│   ├── main.py                        # FastAPI startup orchestrator
+│   ├── worker.py                      # RabbitMQ task consumer & PG registry writer
+│   ├── requirements.txt               # Core requirements
+│   ├── docker-compose.yml             # Docker stack definition
+│   ├── Dockerfile                     # API container build instructions
+│   ├── .env.example                   # Central server config template
+│   ├── rabbitmq_python_package-*.whl  # Custom RabbitMQ library for downstream publishing
 │   ├── 📂 app/
-│   │   ├── config.py                  # Environment config loader
-│   │   └── routes.py                  # FastAPI API endpoints
-│   ├── 📂 services/
-│   │   ├── gmail_client.py            # Gmail API OAuth2 client
-│   │   ├── storage_service.py         # Structured folder storage
-│   │   └── email_processor.py         # Fetch → parse → store orchestrator
-│   ├── 📂 credentials/                # Google OAuth credentials (gitignored)
-│   ├── 📂 storage/                    # Email archive (auto-created)
-│   └── 📂 logs/                       # Runtime logs (auto-created)
+│   │   ├── config.py                  # Configurations loader
+│   │   └── routes.py                  # REST API routes
+│   └── 📂 services/
+│       ├── db_service.py              # PostgreSQL database CRUD & schema
+│       ├── storage_service.py         # NAS WebDAV uploads
+│       └── rabbitmq_publisher.py      # Publishes to ingestion queue
 │
-└── 📄 prompt.txt                      # Original project specification
+└── 📂 dist 3/                          # Built packages & local downstream tools
+    ├── rabbitmq_python_package-*.whl  # Service Queue Python wheel
+    └── ragnarok_database_DEVELOPER_APIS.md # Developer API registry documentation
 ```
 
 ---
 
-## How to Run
+## Tech Stack
 
-### Prerequisites
+| Layer | Component | Tech Stack |
+|---|---|---|
+| **Client / Agent** | **Language & Framework** | Python 3.10+ |
+| | **Mail Protocol** | `pywin32` (Outlook COM Interface) or `imaplib` (IMAP Client fallback) |
+| | **Local Database** | SQLite (WAL mode, index-optimized) |
+| | **Interface** | CLI with curses-based console telemetry TUI (`windows-curses` on Windows) |
+| **Central Server** | **Language & Server** | Python 3.10+, FastAPI, Uvicorn, Nginx |
+| | **Message Queue** | RabbitMQ (AMQP Protocol, `pika` library, custom `service_queue` client) |
+| | **Primary Database** | PostgreSQL (BYTEA blocks for binary attachment blobs) |
+| | **Secondary Backup** | WebDAV over HTTP (connected to remote office NAS) |
+| | **Containerization** | Docker, Docker Compose |
 
-- **Python 3.10+** installed
-- **Git** installed
-- **pip** or **virtualenv** available
+---
+
+## How to Clone and Run
 
 ### Step 1: Clone the Repository
 
+Clone the codebase and step into the folder:
 ```bash
 git clone https://github.com/dkoustubh/Ragnorok-Email-Service.git
 cd Ragnorok-Email-Service
@@ -207,302 +253,176 @@ cd Ragnorok-Email-Service
 
 ---
 
-### Step 2: Setup Sales Agent (Windows Only)
+### Step 2: Setup and Deploy Central Server (Docker Compose)
 
-> ⚠️ **The Sales Agent requires Windows** — it uses Outlook COM automation via `pywin32`.
+The central server is designed to be fully containerized. It runs FastAPI, RabbitMQ, PostgreSQL, and Nginx.
 
-#### 🚀 One-Click Launch (Recommended)
-Simply double-click the **`run_agent.bat`** file inside the `sales-agent` folder. This script will:
-1. Verify Python installation.
-2. Create the `.env` configuration file from the template (if missing).
-3. Set up the virtual environment (`venv`) and install all required libraries.
-4. Auto-launch the agent daemon process directly!
-
-#### Manual Setup
-```bash
-cd sales-agent
-
-# Create virtual environment
-python -m venv venv
-venv\Scripts\activate        # Windows
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Create your .env from template
-copy .env.example .env
-# Edit .env with your settings
-```
-
-**Configure `.env`:**
-```ini
-FORWARD_TO=atsit17@gmail.com        # Central mailbox
-CHECK_INTERVAL_SECONDS=60           # Scan frequency
-OUTLOOK_FOLDER=Inbox                # Outlook folder to monitor
-RFQ_KEYWORDS=rfq,request for quotation,quote request,tender
-FUZZY_MATCH_THRESHOLD=80            # Fuzzy matching threshold
-```
-
-**Run:**
-```bash
-python main.py
-```
-
-
-The agent will:
-1. Connect to Outlook on the local machine
-2. Scan the Inbox every 60 seconds
-3. Detect RFQ emails and forward them
-4. Log all activity to `logs/`
-
----
-
-### Step 3: Setup Central Server
-
-#### 3a. Get Gmail API Credentials
-
-1. Go to [Google Cloud Console](https://console.cloud.google.com/)
-2. Create a new project (or select existing)
-3. Enable the **Gmail API**
-4. Go to **Credentials** → Create **OAuth 2.0 Client ID** (Desktop App)
-5. Download the JSON file
-6. Save it as `central-server/credentials/credentials.json`
-
-#### 3b. Install & Run
-
+#### 2a. Configure Environment Variables
+Copy the server template config and update it:
 ```bash
 cd central-server
-
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate     # macOS/Linux
-# venv\Scripts\activate      # Windows
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Create your .env from template
 cp .env.example .env
-# Edit .env if needed
 ```
-
-**Configure `.env`:**
+Ensure you provide the correct connection settings:
 ```ini
-GMAIL_ADDRESS=atsit17@gmail.com
-GMAIL_CREDENTIALS_FILE=credentials/credentials.json
-GMAIL_TOKEN_FILE=credentials/token.json
-STORAGE_ROOT=storage/Downloads/Emails
-CHECK_INTERVAL_SECONDS=120
-HOST=0.0.0.0
-PORT=8000
+# Database (PostgreSQL inside Docker)
+DB_HOST=192.168.11.86
+DB_PORT=5432
+DB_USER=admin
+DB_PASSWORD=Ats@123*
+DB_NAME=email_service
+
+# NAS WebDAV configuration
+NAS_URL=http://192.168.11.153:3000
+NAS_USER=AI-GPU
+NAS_PASSWORD=Atsit123*
+NAS_FOLDER=Ragnarok_Email
+STORAGE_MODE=nas
+
+# RabbitMQ
+RABBITMQ_HOST=rabbitmq
+RABBITMQ_PORT=5672
+RABBITMQ_USER=ragnarok
+RABBITMQ_PASSWORD=1234
+RABBITMQ_QUEUE=email_queue
 ```
 
-**Run:**
+#### 2b. Install custom RabbitMQ package wheel in the server venv (For local runs / testing)
+If you want to run the FastAPI app or worker directly without containers for development, build a local virtual environment:
 ```bash
-python main.py
+python -m venv venv
+source venv/bin/activate  # macOS / Linux
+# venv\Scripts\activate   # Windows
+
+# Install wheel library and general requirements
+pip install rabbitmq_python_package-0.1.0-py3-none-any.whl
+pip install -r requirements.txt
 ```
 
-On first run, a browser window will open for Gmail OAuth authorization. After that, the server will:
-1. Start the FastAPI server on `http://localhost:8000`
-2. Begin polling Gmail every 120 seconds
-3. Store emails in structured folders under `storage/`
-
-**Access the API docs:**
-```
-http://localhost:8000/docs
-```
-
----
-
-## API Reference
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/api/v1/health` | Health check — returns `{"status": "ok"}` |
-| `POST` | `/api/v1/emails/fetch` | Trigger email fetch in background (async) |
-| `GET` | `/api/v1/emails/fetch/sync` | Fetch emails synchronously, returns `{"processed": N}` |
-
-### Example Usage
-
+#### 2c. Deploy Central Server stack using Docker Compose
+Deploy everything into Docker in daemon mode:
 ```bash
-# Health check
-curl http://localhost:8000/api/v1/health
-
-# Trigger async fetch
-curl -X POST http://localhost:8000/api/v1/emails/fetch
-
-# Sync fetch with count
-curl http://localhost:8000/api/v1/emails/fetch/sync
+docker-compose up --build -d
 ```
-
----
-
-## Configuration
-
-### Sales Agent `.env`
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `FORWARD_TO` | `atsit17@gmail.com` | Email to forward RFQs to |
-| `CHECK_INTERVAL_SECONDS` | `60` | Seconds between inbox scans |
-| `OUTLOOK_FOLDER` | `Inbox` | Outlook folder to monitor |
-| `RFQ_KEYWORDS` | *(see .env.example)* | Comma-separated detection keywords |
-| `FUZZY_MATCH_THRESHOLD` | `80` | RapidFuzz match threshold (0–100) |
-| `LOG_LEVEL` | `INFO` | Logging level |
-
-### Central Server `.env`
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `GMAIL_ADDRESS` | `atsit17@gmail.com` | Gmail account to read from |
-| `GMAIL_CREDENTIALS_FILE` | `credentials/credentials.json` | OAuth2 credentials path |
-| `GMAIL_TOKEN_FILE` | `credentials/token.json` | Cached auth token path |
-| `STORAGE_ROOT` | `storage/Downloads/Emails` | Base path for email archive |
-| `CHECK_INTERVAL_SECONDS` | `120` | Seconds between Gmail polls |
-| `HOST` | `0.0.0.0` | Server bind address |
-| `PORT` | `8000` | Server port |
-
----
-
-## Building the EXE
-
-To package the Sales Agent as a standalone Windows EXE:
-
+Scale backend FastAPI workers for round-robin load-balancing through Nginx:
 ```bash
-cd sales-agent
-
-# Using the included spec file
-pyinstaller build/sales_agent.spec
-
-# Or manually
-pyinstaller --onefile --name RagnarokSalesAgent main.py
+docker-compose up --scale web=3 -d
 ```
 
-The EXE will be generated in `sales-agent/dist/RagnarokSalesAgent.exe`.
-
-> **Note:** Bundle the `.env` file alongside the EXE when deploying to sales PCs.
+To view running containers and logs:
+```bash
+docker-compose ps
+docker-compose logs -f
+```
 
 ---
 
-## Storage Format
+### Step 3: Setup and Run Client Agent (E_Service)
 
-Emails are stored in the following hierarchy:
+The client agent scans mailboxes, runs keywords + fuzzy logic, and reports to the Central Server. It works in two ways:
+1. **Outlook Mode (Windows only)**: Inspects the Outlook desktop client directly.
+2. **IMAP Mode (Cross-platform)**: Connects to Office 365 / Gmail over secure IMAP.
 
+#### 🚀 Windows One-Click Bootstrap (Recommended)
+Simply navigate to the `E_Service` (or `sales-agent`) folder and double-click **`run_agent.bat`**.
+This script will automatically:
+1. Verify if Python is installed. If Python is missing, it **downloads and installs Python silently**.
+2. Creates `.env` configuration file from the template.
+3. Sets up a local virtual environment (`venv`) and upgrades `pip`.
+4. Installs the exact libraries in `requirements.txt`.
+5. Launches the interactive telemetry screen.
+
+#### macOS & Linux Manual Setup (IMAP Mode)
+1. Step into the agent directory:
+   ```bash
+   cd sales-agent # or E_Service
+   ```
+2. Create and activate a Python virtual environment:
+   ```bash
+   python3 -m venv venv
+   source venv/bin/activate
+   ```
+3. Install the dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+4. Configure the `.env` settings:
+   ```bash
+   cp .env.example .env
+   ```
+   Modify `.env`:
+   ```ini
+   MONITORED_EMAIL=koustubh.deodhar@ats-group.com
+   MAIL_CLIENT_MODE=imap
+   IMAP_HOST=outlook.office365.com
+   IMAP_PORT=993
+   IMAP_PASSWORD=your_office_365_app_password_here
+   
+   API_INGEST_URL=http://192.168.11.86/api/v1/emails/submit
+   DELIVERY_METHOD=api
+   ```
+5. Run the daemon:
+   ```bash
+   python main.py
+   ```
+
+#### 📊 TUI Shortcut Keys
+When running, the terminal loads a telemetry console:
+- **`Ctrl + Z`**: Open/close logs stream view.
+- **`Ctrl + P`**: Pause/Resume the polling loop.
+- **`Ctrl + R`**: Force an immediate inbox scan.
+- **`Ctrl + S`**: Stop the polling process.
+- **`Ctrl + Q`**: Exit/Quit.
+
+---
+
+## Developer API Reference
+
+For developers looking to interface with the email and document registry, check out:
+- **Interactive Swagger Docs**: `http://192.168.11.86/docs`
+- **ReDoc API Portal**: `http://192.168.11.86/redoc`
+
+Detailed documentation of endpoints (like creating nested document registries, fetching domain prompts, and markdown invalidation) is saved in [ragnarok_database_DEVELOPER_APIS.md](file:///Users/admin/Desktop/Ragnarok%20Email%20Service/dist%203/ragnarok_database_DEVELOPER_APIS.md).
+
+### Quick Ingestion Check
+```bash
+# Verify system liveness
+curl http://192.168.11.86/healthz
+
+# Fetch central statistics
+curl http://192.168.11.86/api/v1/stats
 ```
-storage/Downloads/Emails/
-└── 📂 Acme/                          # Company (from sender domain)
-    └── 📂 John Doe/                  # Person (from sender name)
-        └── 📂 20240115_143022/        # Timestamp of email
-            ├── 📂 Mail Body/
-            │   ├── body.txt           # Plain text body
-            │   └── body.json          # Full metadata as JSON
+
+---
+
+## Database Schema & Storage Format
+
+### 🐘 PostgreSQL Relational Tables
+Emails are stored securely in normalized tables:
+- **`clients`**: Registry of clients matching specific email domains.
+- **`users`**: Registry of sales reps sending emails.
+- **`emails_registry`**: Stores email bodies, timestamps, and NAS backup path mappings.
+- **`documents_registry`**: Stores document type, file name, validity status (`is_valid`), and the raw binary document payload (`BYTEA`).
+- **`markdowns_registry`**: Stores generated markdown content summaries of documents.
+- **`analyses_registry`**: Stores prompt analyses, gap analysis summaries, and comparisons.
+- **`domains_registry`**: Stores prompts assigned to domains (e.g. Legal, Technical).
+
+### 💾 Remote NAS Storage Hierarchy
+When processing attachments, the worker backups a physical copy to the remote NAS under:
+```
+Ragnarok_Email/
+└── 📂 [Company]/
+    └── 📂 [Sender Name]/
+        └── 📂 [Timestamp_Subject]/
+            ├── 📄 body.txt
+            ├── 📄 metadata.json
             └── 📂 Attachments/
-                ├── specifications.pdf
-                └── drawing.dwg
+                ├── spec_drawing.dwg
+                └── quotation_doc.pdf
 ```
-
-**`body.json` format:**
-```json
-{
-  "subject": "RFQ - Steel Components Q1 2024",
-  "from": "John Doe <john@acme.com>",
-  "date": "Wed, 15 Jan 2024 14:30:22 +0530",
-  "body": "Dear Sir, Please find attached our RFQ...",
-  "attachment_count": 2
-}
-```
-
----
-
-## 🏗️ Production Server Architecture & Deploy (192.168.11.86)
-
-To balance load and ensure message reliability when processing simultaneous bursts of RFQ requests, the Central Server uses an asynchronous queueing system.
-
-```
-                  ┌──────────────────────┐
-                  │      Nginx Proxy     │ (Exposed Port 80)
-                  │    (Load Balancer)   │
-                  └──────────┬───────────┘
-                             │ (Round-Robin)
-             ┌───────────────┼───────────────┐
-             ▼               ▼               ▼
-      ┌────────────┐   ┌────────────┐   ┌────────────┐
-      │ FastAPI #1 │   │ FastAPI #2 │   │ FastAPI #3 │ (Poller instances)
-      └──────┬─────┘   └──────┬─────┘   └──────┬─────┘
-             │                │                │ (Publish Task)
-             ▼                ▼                ▼
-     ┌───────────────────────────────────────────┐
-     │           RabbitMQ Message Queue          │
-     └─────────────────────┬─────────────────────┘
-                           │ (Fair Dispatch Prefetch=1)
-                           ▼
-                  ┌─────────────────┐
-                  │  Python Worker  │ (Async consumer)
-                  └─┬─────────────┬─┘
-                    │             │
-     (Primary CRUD) │             │ (Secondary Backup)
-                    ▼             ▼
-             ┌────────────┐  ┌────────────┐
-             │ PostgreSQL │  │ Remote NAS │ (192.168.11.153:3000)
-             │  (BYTEA)   │  │  (WebDAV)  │
-             └────────────┘  └────────────┘
-```
-
-### 🗄️ Primary CRUD Storage Schema (PostgreSQL)
-The main database holds both metadata and binary attachment blocks (`BYTEA`) directly. No files are saved to the server local filesystem.
-- `emails`: message ID, sender, subject, date, body text, and NAS path reference.
-- `attachments`: name, size, and binary blob data (`BYTEA`).
-
-### ⚙️ How to Deploy on `192.168.11.86`
-
-1. **SSH into the Server**:
-   ```bash
-   ssh ats@192.168.11.86
-   # Password: 1234
-   ```
-2. **Clone and Navigate to Server Folder**:
-   ```bash
-   git clone https://github.com/dkoustubh/Ragnorok-Email-Service.git
-   cd Ragnorok-Email-Service/central-server
-   ```
-3. **Configure Environment Options**:
-   Ensure `.env` matches your environment credentials:
-   - PostgreSQL credentials (`admin` / `Ats@123*`).
-   - NAS WebDAV credentials (`AI-GPU` / `Atsit123*`).
-4. **Boot Up Stack**:
-   ```bash
-   docker-compose up --build -d
-   ```
-5. **Scale Out Web Instances** (Optional load balancing):
-   ```bash
-   docker-compose up --scale web=3 -d
-   ```
-This brings up RabbitMQ, a worker service, multiple scaled backend FastAPI nodes, and Nginx proxying traffic on Port 80.
-
----
-
-## Tech Stack
-
-| Layer | Sales Agent | Central Server |
-|-------|-------------|----------------|
-| **Language** | Python 3.10+ | Python 3.10+ |
-| **Email** | pywin32 (Outlook COM) | Gmail API |
-| **Message Queue** | — | RabbitMQ (pika) |
-| **Database** | SQLite (WAL mode) | PostgreSQL (`psycopg2` BYTEA blob) |
-| **Storage Backup** | — | NAS (WebDAV / HTTP Port 3000) |
-| **Web Server** | — | FastAPI + Uvicorn |
-| **Proxy / Balancer** | — | Nginx |
-| **Packaging** | PyInstaller | Docker & Docker Compose |
-
-
----
-
-## License
-
-This project is proprietary. All rights reserved.
 
 ---
 
 <p align="center">
-  <b>Built with ⚡ by the Ragnarok Team</b>
+  <b>Built with ⚡ by the Ragnarok Development Team</b>
 </p>

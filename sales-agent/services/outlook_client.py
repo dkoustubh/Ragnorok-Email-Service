@@ -3,6 +3,7 @@ import os
 import tempfile
 import requests
 import email
+import time
 from email.header import decode_header
 from loguru import logger
 from config.settings import OUTLOOK_FOLDER, FORWARD_TO, API_INGEST_URL, MONITORED_EMAIL, MAIL_CLIENT_MODE, IMAP_HOST, IMAP_PORT, IMAP_PASSWORD
@@ -37,8 +38,8 @@ def get_outlook():
 
     mode = MAIL_CLIENT_MODE.lower()
 
-    # 1. Try Outlook Desktop (Windows only, when Outlook is installed)
-    if mode in ("auto", "outlook") and os.name == "nt":
+    # On Windows: Always use Outlook Desktop COM (never silently fall back to IMAP)
+    if os.name == "nt" and mode != "imap":
         try:
             import pythoncom
             import win32com.client
@@ -53,41 +54,54 @@ def get_outlook():
             _client_instance = wrapper
             logger.info("Successfully connected to Outlook Desktop COM namespace.")
             return wrapper
+        except ImportError:
+            raise Exception(
+                "pywin32 package is not installed. Run: pip install pywin32\n"
+                "Then restart the Sales Agent."
+            )
         except Exception as e:
-            logger.warning(f"Outlook Desktop COM connection failed: {e}. Falling back to IMAP.")
-            if mode == "outlook":
-                raise Exception("Outlook COM mode requested but failed. Is Outlook installed and logged in?") from e
+            raise Exception(
+                f"Could not connect to Outlook Desktop: {e}\n\n"
+                "Please make sure:\n"
+                "  1. Microsoft Outlook is OPEN and logged in on this PC\n"
+                "  2. Your email account is configured in Outlook\n"
+                "  3. If Outlook shows a security prompt, click 'Allow'\n"
+                "  4. Try restarting Outlook, then run this agent again"
+            )
 
-    # 2. Fallback to IMAP
-    import imaplib
-    wrapper = EmailClientWrapper("imap")
+    # Non-Windows or explicit IMAP mode
+    if mode == "imap" or os.name != "nt":
+        import imaplib
+        wrapper = EmailClientWrapper("imap")
 
-    # Auto-resolve common IMAP hosts based on domain
-    host = IMAP_HOST
-    if not host and MONITORED_EMAIL:
-        domain = MONITORED_EMAIL.split("@")[-1].lower()
-        if "gmail.com" in domain:
-            host = "imap.gmail.com"
-        elif any(d in domain for d in ("outlook.com", "hotmail.com", "office365", "live.com")):
-            host = "outlook.office365.com"
+        # Auto-resolve common IMAP hosts based on domain
+        host = IMAP_HOST
+        if not host and MONITORED_EMAIL:
+            domain = MONITORED_EMAIL.split("@")[-1].lower()
+            if "gmail.com" in domain:
+                host = "imap.gmail.com"
+            elif any(d in domain for d in ("outlook.com", "hotmail.com", "office365", "live.com")):
+                host = "outlook.office365.com"
 
-    if not host:
-        raise Exception("IMAP_HOST is not set and could not be auto-resolved from MONITORED_EMAIL.")
-    if not IMAP_PASSWORD:
-        raise Exception("IMAP_PASSWORD is not set in .env. An App Password is required for Gmail/Outlook IMAP.")
+        if not host:
+            raise Exception("IMAP_HOST is not set and could not be auto-resolved from MONITORED_EMAIL.")
+        if not IMAP_PASSWORD:
+            raise Exception("IMAP_PASSWORD is not set in .env. An App Password is required for Gmail/Outlook IMAP.")
 
-    logger.info(f"Connecting to IMAP server {host}:{IMAP_PORT} for {MONITORED_EMAIL}...")
-    try:
-        mail = imaplib.IMAP4_SSL(host, IMAP_PORT)
-        mail.login(MONITORED_EMAIL, IMAP_PASSWORD)
-        mail.select("INBOX")
-        wrapper.imap_client = mail
-        _client_instance = wrapper
-        logger.info("Successfully authenticated with IMAP server.")
-        return wrapper
-    except Exception as e:
-        logger.error(f"IMAP connection failed: {e}")
-        raise e
+        logger.info(f"Connecting to IMAP server {host}:{IMAP_PORT} for {MONITORED_EMAIL}...")
+        try:
+            mail = imaplib.IMAP4_SSL(host, IMAP_PORT)
+            mail.login(MONITORED_EMAIL, IMAP_PASSWORD)
+            mail.select("INBOX")
+            wrapper.imap_client = mail
+            _client_instance = wrapper
+            logger.info("Successfully authenticated with IMAP server.")
+            return wrapper
+        except Exception as e:
+            logger.error(f"IMAP connection failed: {e}")
+            raise e
+
+    raise Exception("No email backend available. Set MAIL_CLIENT_MODE to 'outlook' or 'imap' in .env.")
 
 
 def get_inbox_emails(namespace):
@@ -294,6 +308,7 @@ def upload_to_api(mail_item) -> bool:
                 "subject": data_dict["subject"],
                 "date": data_dict["received_time"],
                 "body": data_dict["body"],
+                "recipient": MONITORED_EMAIL,
             }
 
             files = []
@@ -318,6 +333,7 @@ def upload_to_api(mail_item) -> bool:
                 "subject": mail_item.Subject or "",
                 "date": str(mail_item.ReceivedTime),
                 "body": mail_item.Body or "",
+                "recipient": MONITORED_EMAIL,
             }
 
             files = []
@@ -340,3 +356,76 @@ def upload_to_api(mail_item) -> bool:
     except Exception as e:
         logger.error(f"Direct API upload failed: {e}")
         return False
+
+
+def send_email_via_outlook(to_email: str, subject: str, body: str) -> bool:
+    """Send an email using Outlook Desktop COM."""
+    try:
+        import win32com.client
+        import pythoncom
+        pythoncom.CoInitialize()
+        outlook = win32com.client.Dispatch("Outlook.Application")
+        mail = outlook.CreateItem(0) # 0 = olMailItem
+        mail.To = to_email
+        mail.Subject = subject
+        mail.Body = body
+        mail.Send()
+        logger.info(f"Successfully sent connection test email via Outlook COM to {to_email}")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to send email via Outlook COM: {e}")
+        return False
+
+
+def run_verification_test_bg(dashboard):
+    """Run End-to-End connection verification in a background thread."""
+    import threading
+    from database.repository import set_config
+
+    def verify():
+        try:
+            dashboard.add_log("I", "Starting End-to-End connection test...")
+            token = f"RAGNAROK-TEST-{int(time.time())}"
+            subject = f"Ragnarok Connection Test {token}"
+            body = (
+                f"This is an automated connection test email for Ragnarok Email Service.\n"
+                f"Token: {token}\n"
+                f"Monitored Email: {settings.MONITORED_EMAIL}\n"
+            )
+            
+            dashboard.add_log("B", f"Sending test email to {settings.FORWARD_TO}...")
+            sent = send_email_via_outlook(settings.FORWARD_TO, subject, body)
+            if not sent:
+                dashboard.add_log("R", "Failed to send test email. Ensure Outlook is open.")
+                return
+            
+            dashboard.add_log("G", "Test email sent! Waiting for ingestion...")
+            dashboard.add_log("I", "Gmail sync can take up to 2 minutes. Polling server...")
+            
+            # API endpoint to search:
+            # http://192.168.11.86/api/v1/emails
+            api_url = settings.API_INGEST_URL.replace("/emails/submit", "/emails")
+            
+            max_attempts = 24  # 24 attempts * 10 seconds = 4 minutes max
+            for attempt in range(max_attempts):
+                time.sleep(10)
+                try:
+                    res = requests.get(api_url, params={"subject": token}, timeout=5)
+                    if res.status_code == 200:
+                        data = res.json()
+                        if data.get("total", 0) > 0:
+                            dashboard.add_log("G", "Central Server successfully stored the test email!")
+                            dashboard.add_log("G", "READY: SYSTEM IS E2E FULLY CONNECTED!")
+                            set_config("connection_verified", "true")
+                            return
+                except Exception as e:
+                    logger.debug(f"Verification poll request error: {e}")
+                
+                dashboard.add_log("I", f"Waiting... (Attempt {attempt+1}/{max_attempts})")
+            
+            dashboard.add_log("R", "Verification timeout. Check server logs.")
+        except Exception as e:
+            logger.error(f"Verification test error: {e}")
+            dashboard.add_log("R", f"Verification test error: {e}")
+
+    threading.Thread(target=verify, daemon=True).start()
