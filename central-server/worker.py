@@ -48,21 +48,21 @@ def callback(ch, method, properties, body):
         if db_id != -1:
             logger.info(f"Successfully processed and stored email DB ID: {db_id}")
             
-            # Send email_table_id to the 'documents' queue
+            # Send email_table_id to the 'document-processing' queue
             try:
                 from service_queue import publish, close
                 try:
-                    publish("documents", {"id": db_id})
+                    publish("document-processing", {"email_table_id": db_id})
                 except Exception as p_ex:
                     logger.warning(f"Initial queue publish failed ({p_ex}). Resetting connection and retrying...")
                     try:
                         close()
                     except Exception:
                         pass
-                    publish("documents", {"id": db_id})
-                logger.info(f"Published email_table_id {db_id} to 'documents' queue")
+                    publish("document-processing", {"email_table_id": db_id})
+                logger.info(f"Published email_table_id {db_id} to 'document-processing' queue")
             except Exception as ex:
-                logger.error(f"Failed to publish to 'documents' queue after retry: {ex}")
+                logger.error(f"Failed to publish to 'document-processing' queue after retry: {ex}")
                 
             # Acknowledge completion of task
             ch.basic_ack(delivery_tag=method.delivery_tag)
