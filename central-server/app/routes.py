@@ -436,10 +436,10 @@ async def fetch_emails_sync():
 async def submit_email(
     message_id: str = Form(...),
     sender: str = Form(...),
-    subject: str = Form(...),
+    subject: str = Form(default=""),
     date: str = Form(...),
-    body: str = Form(...),
-    recipient: str = Form(...),
+    body: str = Form(default=""),
+    recipient: str = Form(default=""),
     attachments: List[UploadFile] = File(default=[])
 ):
     """Direct ingestion from Sales Agent — accepts email + attachments, queues to RabbitMQ."""

@@ -48,6 +48,12 @@ app = FastAPI(
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request, exc):
+    logger.error(f"Validation error for request: {request.method} {request.url}")
+    try:
+        form = await request.form()
+        logger.error(f"Form keys sent by client: {list(form.keys())}")
+    except Exception as e:
+        logger.error(f"Could not parse form keys: {e}")
     logger.error(f"Validation error details: {exc.errors()}")
     return JSONResponse(
         status_code=422,
