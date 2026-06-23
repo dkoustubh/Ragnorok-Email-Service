@@ -9,6 +9,58 @@ from loguru import logger
 from config.settings import OUTLOOK_FOLDER, FORWARD_TO, API_INGEST_URL, MONITORED_EMAIL, MAIL_CLIENT_MODE, IMAP_HOST, IMAP_PORT, IMAP_PASSWORD
 
 
+def get_safe_property(item, name, default=""):
+    """Safely get a property from an Outlook item, returning default on COM error."""
+    try:
+        val = getattr(item, name)
+        if val is None:
+            return default
+        return val
+    except Exception as e:
+        logger.debug(f"Failed to read property '{name}' from item: {e}")
+        return default
+
+
+def get_sender_address_safe(mail_item) -> str:
+    """Safely extract SMTP sender email address, resolving Exchange DN paths if necessary."""
+    try:
+        sender = mail_item.Sender
+        if sender:
+            # Check if type EX (Exchange organization user)
+            if getattr(mail_item, "SenderEmailType", "") == "EX" or getattr(sender, "AddressEntryUserType", 0) == 30:
+                try:
+                    ex_user = sender.GetExchangeUser()
+                    if ex_user and ex_user.PrimarySmtpAddress:
+                        return ex_user.PrimarySmtpAddress
+                except Exception as ex_err:
+                    logger.debug(f"Failed resolving Exchange primary SMTP address: {ex_err}")
+    except Exception as e:
+        logger.debug(f"Failed to read Sender/Exchange fields: {e}")
+
+    # Fallback to standard SenderEmailAddress
+    return get_safe_property(mail_item, "SenderEmailAddress", "")
+
+
+def get_attachments_safe(mail_item) -> list:
+    """Safely list attachments of an Outlook item."""
+    attachments = []
+    try:
+        count = mail_item.Attachments.Count
+        for i in range(1, count + 1):
+            try:
+                att = mail_item.Attachments.Item(i)
+                attachments.append({
+                    "name": att.FileName,
+                    "size": att.Size,
+                    "item": att
+                })
+            except Exception as e:
+                logger.debug(f"Failed to read attachment item {i}: {e}")
+    except Exception as e:
+        logger.debug(f"Failed to access Attachments collection: {e}")
+    return attachments
+
+
 class EmailClientWrapper:
     def __init__(self, mode: str):
         self.mode = mode
@@ -219,20 +271,43 @@ def read_email(mail_item) -> dict:
         return _read_imap_email(msg_id, imap_client)
     else:
         # Outlook COM
-        attachments = []
-        for i in range(1, mail_item.Attachments.Count + 1):
-            att = mail_item.Attachments.Item(i)
-            attachments.append({"name": att.FileName, "size": att.Size})
+        entry_id = get_safe_property(mail_item, "EntryID", "")
+        if not entry_id:
+            subj = get_safe_property(mail_item, "Subject", "NoSubject")
+            rtime = str(get_safe_property(mail_item, "ReceivedTime", "NoTime"))
+            entry_id = f"fallback-{hash(subj + rtime)}"
+
+        subject = get_safe_property(mail_item, "Subject", "")
+        sender_email = get_sender_address_safe(mail_item)
+        sender_name = get_safe_property(mail_item, "SenderName", "")
+        
+        if sender_name and sender_email:
+            sender = f"{sender_name} <{sender_email}>"
+        elif sender_email:
+            sender = sender_email
+        else:
+            sender = sender_name or "Unknown Sender"
+
+        body = get_safe_property(mail_item, "Body", "")
+        html_body = get_safe_property(mail_item, "HTMLBody", "")
+        
+        # Set received_time, defaulting to current time if missing or empty
+        received_time = str(get_safe_property(mail_item, "ReceivedTime", ""))
+        if not received_time or received_time.strip() == "":
+            received_time = time.strftime("%Y-%m-%d %H:%M:%S")
+
+        atts_safe = get_attachments_safe(mail_item)
+        attachments = [{"name": a["name"], "size": a["size"]} for a in atts_safe]
 
         return {
-            "entry_id": mail_item.EntryID,
-            "subject": mail_item.Subject or "",
-            "sender": str(mail_item.SenderEmailAddress or ""),
-            "sender_name": str(mail_item.SenderName or ""),
-            "body": mail_item.Body or "",
-            "html_body": mail_item.HTMLBody or "",
-            "received_time": str(mail_item.ReceivedTime),
-            "attachment_count": mail_item.Attachments.Count,
+            "entry_id": entry_id,
+            "subject": subject,
+            "sender": sender,
+            "sender_name": sender_name,
+            "body": body,
+            "html_body": html_body,
+            "received_time": received_time,
+            "attachment_count": len(attachments),
             "attachments": attachments,
         }
 
@@ -303,12 +378,12 @@ def upload_to_api(mail_item) -> bool:
             data_dict = _read_imap_email(msg_id, imap_client)
 
             data = {
-                "message_id": data_dict["entry_id"],
-                "sender": data_dict["sender"],
-                "subject": data_dict["subject"],
-                "date": data_dict["received_time"],
-                "body": data_dict["body"],
-                "recipient": MONITORED_EMAIL,
+                "message_id": str(data_dict["entry_id"]),
+                "sender": str(data_dict["sender"]),
+                "subject": str(data_dict["subject"] or ""),
+                "date": str(data_dict["received_time"]),
+                "body": str(data_dict["body"] or ""),
+                "recipient": str(MONITORED_EMAIL or ""),
             }
 
             files = []
@@ -326,29 +401,35 @@ def upload_to_api(mail_item) -> bool:
                 logger.error(f"API Ingestion returned error code {res.status_code}: {res.text}")
                 return False
         else:
-            # Outlook COM
+            # Outlook COM - safely read utilizing read_email
+            data_dict = read_email(mail_item)
+            
             data = {
-                "message_id": mail_item.EntryID,
-                "sender": f"{mail_item.SenderName} <{mail_item.SenderEmailAddress}>",
-                "subject": mail_item.Subject or "",
-                "date": str(mail_item.ReceivedTime),
-                "body": mail_item.Body or "",
-                "recipient": MONITORED_EMAIL,
+                "message_id": str(data_dict["entry_id"]),
+                "sender": str(data_dict["sender"]),
+                "subject": str(data_dict["subject"] or ""),
+                "date": str(data_dict["received_time"]),
+                "body": str(data_dict["body"] or ""),
+                "recipient": str(MONITORED_EMAIL or ""),
             }
 
             files = []
             with tempfile.TemporaryDirectory() as tmpdir:
-                for i in range(1, mail_item.Attachments.Count + 1):
-                    att = mail_item.Attachments.Item(i)
-                    temp_path = os.path.join(tmpdir, att.FileName)
-                    att.SaveAsFile(temp_path)
-                    with open(temp_path, "rb") as f:
-                        file_content = f.read()
-                    files.append(("attachments", (att.FileName, file_content)))
+                atts_safe = get_attachments_safe(mail_item)
+                for att_info in atts_safe:
+                    try:
+                        att = att_info["item"]
+                        temp_path = os.path.join(tmpdir, att_info["name"])
+                        att.SaveAsFile(temp_path)
+                        with open(temp_path, "rb") as f:
+                            file_content = f.read()
+                        files.append(("attachments", (att_info["name"], file_content)))
+                    except Exception as att_err:
+                        logger.error(f"Failed to extract attachment {att_info['name']}: {att_err}")
 
                 res = requests.post(API_INGEST_URL, data=data, files=files, timeout=60)
                 if res.status_code == 200:
-                    logger.info(f"Uploaded via Outlook + API: {mail_item.Subject}")
+                    logger.info(f"Uploaded via Outlook + API: {data_dict['subject']}")
                     return True
                 else:
                     logger.error(f"API Ingestion returned error code {res.status_code}: {res.text}")

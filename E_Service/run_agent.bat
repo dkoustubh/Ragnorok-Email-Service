@@ -1,89 +1,90 @@
 @echo off
-title E_Service - Lightweight Outlook Email Ingest Agent
-cd /d %~dp0
+title Ragnarok Sales Agent Launcher
+cd /d "%~dp0"
 
-:: 1. Check if Python is in PATH
-python --version >nul 2>&1
-if %errorlevel% equ 0 (
-    set "PY_CMD=python"
-    goto :create_venv
+echo [Ragnarok] Checking Python installation...
+
+:: Try running default python from PATH
+set "PYTHON_CMD=python"
+%PYTHON_CMD% -c "import sys" >nul 2>&1
+if %errorlevel% equ 0 goto python_found
+
+:: Check common default User AppData Python paths
+if exist "%USERPROFILE%\AppData\Local\Programs\Python\Python310\python.exe" (
+    set "PYTHON_CMD=%USERPROFILE%\AppData\Local\Programs\Python\Python310\python.exe"
+    goto python_found
+)
+if exist "%USERPROFILE%\AppData\Local\Programs\Python\Python311\python.exe" (
+    set "PYTHON_CMD=%USERPROFILE%\AppData\Local\Programs\Python\Python311\python.exe"
+    goto python_found
+)
+if exist "%USERPROFILE%\AppData\Local\Programs\Python\Python312\python.exe" (
+    set "PYTHON_CMD=%USERPROFILE%\AppData\Local\Programs\Python\Python312\python.exe"
+    goto python_found
 )
 
-:: 2. Check if Python is in AppData Local Programs folder
-set "USER_PY=%USERPROFILE%\AppData\Local\Programs\Python\Python311\python.exe"
-if exist "%USER_PY%" (
-    set "PY_CMD=%USER_PY%"
-    goto :create_venv
-)
+echo [Ragnarok] Python not found on this machine.
+echo [Ragnarok] Starting automatic silent download and installation of Python 3.10...
 
-:: 3. Download and Install Python
-echo [INFO] Python not found on system. Preparing automatic silent installation...
-echo Downloading Python installer from python.org...
+:: Download Python installer using built-in curl
+set "INSTALLER_URL=https://www.python.org/ftp/python/3.10.11/python-3.10.11-amd64.exe"
+set "INSTALLER_FILE=%TEMP%\python-3.10.11-amd64.exe"
 
-powershell -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile('https://www.python.org/ftp/python/3.11.4/python-3.11.4-amd64.exe', 'python_installer.exe')"
-if %errorlevel% neq 0 (
-    echo [ERROR] Failed to download Python installer. Please check your internet connection.
+echo [Ragnarok] Downloading Python installer...
+curl -L -o "%INSTALLER_FILE%" "%INSTALLER_URL%"
+if not exist "%INSTALLER_FILE%" (
+    echo [ERROR] Failed to download Python installer. Please install Python 3.10 manually.
     pause
-    exit /b
+    exit /b 1
 )
 
-echo Installing Python 3.11 silently (this may take a minute)...
-start /wait python_installer.exe /quiet PrependPath=1 InstallAllUsers=0
-if exist python_installer.exe del python_installer.exe
+echo [Ragnarok] Installing Python silently (User folder, prepending to path)...
+start /wait "" "%INSTALLER_FILE%" /quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_pip=1
 
-:: Verify installation
-if exist "%USER_PY%" (
-    set "PY_CMD=%USER_PY%"
-    echo [SUCCESS] Python successfully installed locally!
-    goto :create_venv
+:: Delete the installer
+del "%INSTALLER_FILE%" >nul 2>&1
+
+:: Re-verify installation paths
+if exist "%USERPROFILE%\AppData\Local\Programs\Python\Python310\python.exe" (
+    set "PYTHON_CMD=%USERPROFILE%\AppData\Local\Programs\Python\Python310\python.exe"
+    goto python_found
 )
 
-echo [ERROR] Python installation completed but python.exe was not found at:
-echo %USER_PY%
-echo Please install Python 3.10+ manually from https://python.org.
+%PYTHON_CMD% -c "import sys" >nul 2>&1
+if %errorlevel% neq 0 (
+    echo [ERROR] Python installation completed but python command could not be located.
+    echo Please restart this terminal or install Python 3.10 manually.
+    pause
+    exit /b 1
+)
+
+:python_found
+echo [Ragnarok] Python verified successfully.
+
+:: Copy env file template if not exists
+if not exist ".env" (
+    echo [Ragnarok] Creating .env file from template...
+    copy .env.example .env
+)
+
+:: Create virtual environment if not exists
+if not exist "venv\Scripts\python.exe" (
+    echo [Ragnarok] Creating virtual environment...
+    if exist "venv" rd /s /q venv
+    "%PYTHON_CMD%" -m venv venv
+)
+
+echo [Ragnarok] Installing/updating dependencies...
+if not exist "venv\Scripts\pip.exe" (
+    echo [ERROR] Virtual environment scripts are missing. Try running this script as Administrator.
+    pause
+    exit /b 1
+)
+venv\Scripts\pip install --upgrade pip
+venv\Scripts\pip install -r requirements.txt
+
+echo [Ragnarok] Starting Sales Agent daemon...
+venv\Scripts\python main.py
+
+
 pause
-exit /b
-
-:create_venv
-:: 4. Create virtual environment if it does not exist fully
-if exist venv\Scripts\python.exe goto :install_deps
-
-echo Creating Python Virtual Environment (venv)...
-"%PY_CMD%" -m venv venv
-if %errorlevel% neq 0 (
-    echo [ERROR] Failed to create virtual environment.
-    pause
-    exit /b
-)
-
-:install_deps
-:: 5. Install dependencies
-echo Upgrading pip and installing dependencies...
-call venv\Scripts\python.exe -m pip install --upgrade pip
-if %errorlevel% neq 0 (
-    echo [WARNING] Failed to upgrade pip. Proceeding with dependency installation...
-)
-
-call venv\Scripts\python.exe -m pip install -r requirements.txt
-if %errorlevel% neq 0 (
-    echo [ERROR] Dependency installation failed.
-    pause
-    exit /b
-)
-
-:: 6. Reset database if flag is passed
-if "%1"=="--reset" (
-    echo Resetting local processed emails database...
-    if exist processed.db del processed.db
-    if exist processed.db-shm del processed.db-shm
-    if exist processed.db-wal del processed.db-wal
-)
-
-:: 7. Run Agent
-echo Starting E_Service daemon...
-call venv\Scripts\python.exe main.py
-if %errorlevel% neq 0 (
-    echo.
-    echo [ERROR] The agent crashed or exited with an error.
-    pause
-)
