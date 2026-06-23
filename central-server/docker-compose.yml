@@ -9,7 +9,6 @@ services:
       - .env
     environment:
       - DB_HOST=host.docker.internal # Connect to Postgres on host machine
-      - RABBITMQ_HOST=host.docker.internal # Connect to standalone RabbitMQ container on host
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
@@ -27,7 +26,6 @@ services:
       - .env
     environment:
       - DB_HOST=host.docker.internal # Connect to Postgres on host machine
-      - RABBITMQ_HOST=host.docker.internal # Connect to standalone RabbitMQ container on host
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
