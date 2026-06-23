@@ -410,8 +410,12 @@ class Dashboard:
             print(make_top_border("Connection Profile & Status", 59, CYAN))
             p1 = pad_line(f"  {BRIGHT_CYAN}●{RESET} Account Email : {self.monitored_email}", "", 59)
             p2 = pad_line(f"  {BRIGHT_CYAN}●{RESET} Forward To     : {self.forward_email}", "", 59)
+            server_total = self.server_stats.get("total_emails", "N/A")
+            server_host = settings.API_INGEST_URL.split("/api")[0]
+            p3 = pad_line(f"  {BRIGHT_CYAN}●{RESET} Central Server : {server_host} (Total Ingested: {server_total})", "", 59)
             print(f"{CYAN}{BOLD}│{RESET}{p1}{CYAN}{BOLD}│{RESET}")
             print(f"{CYAN}{BOLD}│{RESET}{p2}{CYAN}{BOLD}│{RESET}")
+            print(f"{CYAN}{BOLD}│{RESET}{p3}{CYAN}{BOLD}│{RESET}")
             
             print(make_middle_divider("Checkpoints", 59, CYAN))
             
