@@ -61,6 +61,12 @@ if %errorlevel% neq 0 (
 :python_found
 echo [Ragnarok] Python verified successfully.
 
+:: If in dev mode (git repository exists in parent directory), build the zip file automatically
+if exist "..\.git" (
+    echo [Ragnarok] Dev environment detected. Auto-building archive...
+    "%PYTHON_CMD%" build_zip.py
+)
+
 :: Copy env file template if not exists
 if not exist ".env" (
     echo [Ragnarok] Creating .env file from template...

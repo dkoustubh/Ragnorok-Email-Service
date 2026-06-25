@@ -42,3 +42,30 @@ def publish_email_task(email_data: dict, attachment_bytes: dict[str, str]):
     except Exception as e:
         logger.error(f"Failed to publish email task to RabbitMQ: {e}")
         raise e
+
+
+def publish_to_queue(queue_name: str, payload: dict):
+    """Publish a JSON payload to any named RabbitMQ queue."""
+    try:
+        credentials = pika.PlainCredentials(RABBITMQ_USER, RABBITMQ_PASSWORD)
+        parameters = pika.ConnectionParameters(
+            host=RABBITMQ_HOST,
+            port=RABBITMQ_PORT,
+            credentials=credentials,
+            heartbeat=600,
+            blocked_connection_timeout=300
+        )
+        connection = pika.BlockingConnection(parameters)
+        channel = connection.channel()
+        channel.queue_declare(queue=queue_name, durable=True)
+        channel.basic_publish(
+            exchange="",
+            routing_key=queue_name,
+            body=json.dumps(payload),
+            properties=pika.BasicProperties(delivery_mode=2)
+        )
+        connection.close()
+        logger.info(f"Published to '{queue_name}': {payload}")
+    except Exception as e:
+        logger.error(f"Failed to publish to '{queue_name}': {e}")
+        raise e

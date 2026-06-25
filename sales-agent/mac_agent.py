@@ -185,7 +185,10 @@ RESET = "\033[0m"
 
 
 def process_and_upload(email_meta: dict) -> bool:
-    """Fetch details, detect RFQ, and upload to the central server."""
+    """Fetch details, detect RFQ, and upload to the Ragnarok Database API."""
+    import base64
+    import re
+    
     msg_id = email_meta["id"]
     subject = email_meta["subject"]
     sender = email_meta["sender"]
@@ -196,8 +199,14 @@ def process_and_upload(email_meta: dict) -> bool:
     logger.info(f"Ingesting Email on Mac Outlook: {subject} from {sender}")
     print(f"{YELLOW}●{RESET} Found Email: '{subject}' from {sender}")
     
-    # Process attachments
-    files = []
+    # Parse sender into parts
+    match = re.search(r'<(.+?)>', sender)
+    sender_email = match.group(1) if match else sender
+    sender_name = sender.split('<')[0].strip().strip('"') if '<' in sender else sender_email.split('@')[0]
+    sender_domain = sender_email.split('@')[1] if '@' in sender_email else "Unknown"
+    
+    # Process attachments as base64
+    documents = []
     uploaded = False
     with tempfile.TemporaryDirectory() as tmpdir:
         downloaded_filenames = download_attachments_applescript(msg_id, tmpdir)
@@ -206,30 +215,37 @@ def process_and_upload(email_meta: dict) -> bool:
             fpath = os.path.join(tmpdir, fname)
             with open(fpath, "rb") as f:
                 content = f.read()
-            files.append(("attachments", (fname, content)))
+            ext = os.path.splitext(fname)[1].lstrip(".") or "bin"
+            documents.append({
+                "document_base64": base64.b64encode(content).decode("utf-8"),
+                "document_type": ext,
+                "document_name": fname,
+                "is_valid": True
+            })
             
-        # Submit to API
-        data = {
-            "message_id": msg_id,
-            "sender": sender,
-            "subject": subject,
-            "date": date_str,
-            "body": body,
-            "recipient": settings.MONITORED_EMAIL,
+        # Submit JSON to Ragnarok Database API
+        json_payload = {
+            "client_name": sender_domain or sender_name,
+            "client_emails": [sender_email],
+            "user_name": settings.MONITORED_EMAIL.split("@")[0] if settings.MONITORED_EMAIL else "Sales User",
+            "user_email": settings.MONITORED_EMAIL or "",
+            "email_body_text": body or "",
+            "signature": "",
+            "documents": documents
         }
         
         try:
-            res = requests.post(settings.API_INGEST_URL, data=data, files=files, timeout=60)
+            res = requests.post(settings.API_INGEST_URL, json=json_payload, timeout=120)
             if res.status_code == 200:
-                logger.info(f"Successfully uploaded RFQ to Central Server: {subject}")
-                print(f"{GREEN}●{RESET} Uploaded: '{subject}' to Central Server.")
+                logger.info(f"Successfully uploaded to Ragnarok API: {subject}")
+                print(f"{GREEN}●{RESET} Uploaded: '{subject}' to Ragnarok API.")
                 uploaded = True
             else:
-                logger.error(f"API upload failed with status {res.status_code}: {res.text}")
+                logger.error(f"Ragnarok API failed with status {res.status_code}: {res.text}")
                 print(f"{RED}●{RESET} Upload failed (HTTP {res.status_code})")
         except Exception as e:
-            logger.error(f"Request to Central Server failed: {e}")
-            print(f"{RED}●{RESET} Connection to Central Server failed: {e}")
+            logger.error(f"Request to Ragnarok API failed: {e}")
+            print(f"{RED}●{RESET} Connection to Ragnarok API failed: {e}")
             
     # Mark in deduplication database
     mark_processed(msg_id, subject, sender, forwarded=uploaded)

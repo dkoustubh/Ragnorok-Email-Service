@@ -5,10 +5,10 @@ import psycopg2
 url = "http://192.168.11.86/api/v1/emails/submit"
 
 data = {
-    "message_id": "test_unified_message_777",
+    "message_id": f"test_unified_message_{int(time.time())}",
     "sender": "Gaurav Yadav <gaurav@ats-group.com>",
     "subject": "RFQ - Test Unified Table Ingestion",
-    "date": "2026-06-17 10:35:00",
+    "date": time.strftime("%Y-%m-%d %H:%M:%S"),
     "body": "This is a body for testing the new unified_emails table.",
     "recipient": "gaurav@ats-group.com"
 }

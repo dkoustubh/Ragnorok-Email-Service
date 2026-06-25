@@ -2,16 +2,94 @@
 import base64
 import json
 import io
+import os
+import traceback
+import threading
+import requests
 import psycopg2
+from loguru import logger
 from typing import List, Optional
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, BackgroundTasks, File, Form, UploadFile, Query, HTTPException
 from fastapi.responses import StreamingResponse
 from services.email_processor import process_new_emails
-from services.rabbitmq_publisher import publish_email_task
-from services.db_service import get_db_connection
+from services.rabbitmq_publisher import publish_email_task, publish_to_queue
+from services.db_service import get_db_connection, get_ragnarok_db_connection
 
 router = APIRouter(prefix="/api/v1", tags=["emails"])
+
+# ──────────────────────────────────────────────────────────────
+#  SUBMIT-EMAIL HELPERS
+# ──────────────────────────────────────────────────────────────
+
+# Internal URL for the email creation API (this server's own /api/v1/emails endpoint)
+EMAIL_API_BASE = os.getenv("EMAIL_API_BASE", "http://127.0.0.1:8000/api/v1")
+
+# RabbitMQ queue used by the document-processing pipeline
+PROCESSING_QUEUE = "document-processing"
+
+# Supported file extensions → normalised type strings
+_EXTENSION_MAP = {
+    ".pdf": "pdf",
+    ".docx": "docx",
+    ".doc": "doc",
+    ".xlsx": "xlsx",
+    ".xls": "xls",
+    ".csv": "csv",
+    ".txt": "txt",
+    ".png": "png",
+    ".jpg": "jpg",
+    ".jpeg": "jpeg",
+    ".eml": "eml",
+    ".msg": "msg",
+}
+
+
+def normalize_document_type(filename: str) -> str:
+    """Derive a normalised document type string from a filename extension."""
+    if not filename:
+        raise HTTPException(status_code=400, detail="Filename is empty.")
+    ext = os.path.splitext(filename)[1].lower()
+    doc_type = _EXTENSION_MAP.get(ext)
+    if doc_type is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type: '{ext}'. Supported: {', '.join(_EXTENSION_MAP.keys())}",
+        )
+    return doc_type
+
+
+# ── Thread-safe UI state (single-user processing gate) ───────
+_ui_state_lock = threading.Lock()
+_ui_state = {
+    "status": "idle",
+    "message": "",
+    "analysis": None,
+    "invalid_doc_id": None,
+    "active_email_table_id": None,
+    "active_md_id": None,
+}
+
+
+def get_ui_state_copy() -> dict:
+    """Return a snapshot of the current UI state."""
+    with _ui_state_lock:
+        return dict(_ui_state)
+
+
+def set_ui_state(**kwargs):
+    """Update one or more UI state fields atomically."""
+    with _ui_state_lock:
+        _ui_state.update(kwargs)
+
+
+def ensure_processing_queue_ready():
+    """Declare the processing queue so it exists before first publish."""
+    try:
+        publish_to_queue(PROCESSING_QUEUE, {"_ping": True})
+    except Exception:
+        logger.warning("Could not ping processing queue — it may not exist yet.")
+
 
 
 # ──────────────────────────────────────────────────────────────
@@ -580,11 +658,11 @@ class DomainResponse(BaseModel):
 # ──────────────────────────────────────────────────────────────
 @router.post("/clients", response_model=ClientResponse, tags=["clients"])
 async def create_client(client: ClientCreate):
-    conn = get_db_connection()
+    conn = get_ragnarok_db_connection()
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                INSERT INTO clients_registry (client_name) VALUES (%s)
+                INSERT INTO clients (client_name) VALUES (%s)
                 ON CONFLICT (client_name) DO UPDATE SET client_name = EXCLUDED.client_name
                 RETURNING id, client_name;
             """, (client.client_name,))
@@ -595,7 +673,7 @@ async def create_client(client: ClientCreate):
             if client.emails:
                 for email in client.emails:
                     cur.execute("""
-                        INSERT INTO client_emails_registry (client_id, email) VALUES (%s, %s)
+                        INSERT INTO client_emails (client_id, email) VALUES (%s, %s)
                         ON CONFLICT (email) DO NOTHING;
                     """, (client_id, email))
             conn.commit()
@@ -609,10 +687,10 @@ async def create_client(client: ClientCreate):
 
 @router.get("/clients/by-name/{client_name}", response_model=ClientByNameResponse, tags=["clients"])
 async def get_client_by_name(client_name: str):
-    conn = get_db_connection()
+    conn = get_ragnarok_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, client_name FROM clients_registry WHERE client_name = %s", (client_name,))
+            cur.execute("SELECT id, client_name FROM clients WHERE client_name = %s", (client_name,))
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Client not found")
@@ -623,12 +701,12 @@ async def get_client_by_name(client_name: str):
 
 @router.post("/emails", response_model=EmailCreateResponse, tags=["emails_registry"])
 async def create_email_registry(email_req: EmailCreate):
-    conn = get_db_connection()
+    conn = get_ragnarok_db_connection()
     try:
         with conn.cursor() as cur:
             # 1. client
             cur.execute("""
-                INSERT INTO clients_registry (client_name) VALUES (%s)
+                INSERT INTO clients (client_name) VALUES (%s)
                 ON CONFLICT (client_name) DO UPDATE SET client_name = EXCLUDED.client_name
                 RETURNING id, client_name;
             """, (email_req.client_name,))
@@ -639,16 +717,16 @@ async def create_email_registry(email_req: EmailCreate):
             # 2. client emails
             for email in email_req.client_emails:
                 cur.execute("""
-                    INSERT INTO client_emails_registry (client_id, email) VALUES (%s, %s)
+                    INSERT INTO client_emails (client_id, email) VALUES (%s, %s)
                     ON CONFLICT (email) DO NOTHING;
                 """, (client_id, email))
                 
             # 3. user
             cur.execute("""
-                INSERT INTO users_registry (client_id, u_name, u_mail) VALUES (%s, %s, %s)
+                INSERT INTO users (u_name, u_mail) VALUES (%s, %s)
                 ON CONFLICT (u_mail) DO UPDATE SET u_name = EXCLUDED.u_name
                 RETURNING uid, u_name, u_mail;
-            """, (client_id, email_req.user_name, email_req.user_email))
+            """, (email_req.user_name, email_req.user_email))
             user_row = cur.fetchone()
             uid = user_row[0]
             u_name = user_row[1]
@@ -656,7 +734,7 @@ async def create_email_registry(email_req: EmailCreate):
             
             # 4. email record
             cur.execute("""
-                INSERT INTO emails_registry (client_id, user_id, email_body_text, signature)
+                INSERT INTO emails (client_id, user_id, email_body_text, signature)
                 VALUES (%s, %s, %s, %s)
                 RETURNING email_table_id, client_id, user_id, email_body_text, signature;
             """, (client_id, uid, email_req.email_body_text, email_req.signature))
@@ -681,7 +759,7 @@ async def create_email_registry(email_req: EmailCreate):
                         raise HTTPException(status_code=400, detail="Invalid base64 encoding in document")
                         
                     cur.execute("""
-                        INSERT INTO documents_registry (email_table_id, document_type, document_name, is_valid, document_blob)
+                        INSERT INTO documents (email_table_id, document_type, document_name, is_valid, document_blob)
                         VALUES (%s, %s, %s, %s, %s)
                         RETURNING doc_id, email_table_id, document_type, document_name, is_valid;
                     """, (email_table_id, doc.document_type, doc.document_name, doc.is_valid, psycopg2.Binary(doc_bytes)))
@@ -695,6 +773,13 @@ async def create_email_registry(email_req: EmailCreate):
                     })
             
             conn.commit()
+
+            # Publish to document-processing queue for downstream pipeline
+            try:
+                publish_to_queue("document-processing", {"email_table_id": email_table_id})
+            except Exception as q_ex:
+                logger.warning(f"Failed to publish to document-processing queue: {q_ex}")
+
             return {
                 "email": email_inner,
                 "client": {"id": client_id, "client_name": client_name_val},
@@ -713,17 +798,17 @@ async def create_email_registry(email_req: EmailCreate):
 
 @router.post("/emails/{email_table_id}/markdown", response_model=MarkdownResponse, tags=["emails_registry"])
 async def add_markdown_to_email(email_table_id: int, markdown_req: MarkdownCreate):
-    conn = get_db_connection()
+    conn = get_ragnarok_db_connection()
     try:
         with conn.cursor() as cur:
             # check if email exists
-            cur.execute("SELECT 1 FROM emails_registry WHERE email_table_id = %s", (email_table_id,))
+            cur.execute("SELECT 1 FROM emails WHERE email_table_id = %s", (email_table_id,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="Email not found")
                 
             # insert markdown
             cur.execute("""
-                INSERT INTO markdowns_registry (email_table_id, doc_id, content_md)
+                INSERT INTO markdown_contents (email_table_id, doc_id, content_md)
                 VALUES (%s, %s, %s)
                 RETURNING md_id, email_table_id, doc_id, content_md;
             """, (email_table_id, markdown_req.doc_id, markdown_req.content_md))
@@ -747,13 +832,13 @@ async def add_markdown_to_email(email_table_id: int, markdown_req: MarkdownCreat
 
 @router.get("/emails/{email_table_id}", response_model=EmailGetResponse, tags=["emails_registry"])
 async def get_full_email_registry(email_table_id: int):
-    conn = get_db_connection()
+    conn = get_ragnarok_db_connection()
     try:
         with conn.cursor() as cur:
             # 1. Fetch email
             cur.execute("""
                 SELECT email_table_id, client_id, user_id, email_body_text, signature 
-                FROM emails_registry WHERE email_table_id = %s
+                FROM emails WHERE email_table_id = %s
             """, (email_table_id,))
             row = cur.fetchone()
             if not row:
@@ -770,7 +855,7 @@ async def get_full_email_registry(email_table_id: int):
             user_id = row[2]
             
             # 2. Fetch client
-            cur.execute("SELECT id, client_name FROM clients_registry WHERE id = %s", (client_id,))
+            cur.execute("SELECT id, client_name FROM clients WHERE id = %s", (client_id,))
             client_row = cur.fetchone()
             client_inner = {
                 "id": client_row[0] if client_row else client_id,
@@ -778,7 +863,7 @@ async def get_full_email_registry(email_table_id: int):
             }
             
             # 3. Fetch user
-            cur.execute("SELECT uid, u_name, u_mail FROM users_registry WHERE uid = %s", (user_id,))
+            cur.execute("SELECT uid, u_name, u_mail FROM users WHERE uid = %s", (user_id,))
             user_row = cur.fetchone()
             user_inner = {
                 "uid": user_row[0] if user_row else user_id,
@@ -789,7 +874,7 @@ async def get_full_email_registry(email_table_id: int):
             # 4. Fetch documents
             cur.execute("""
                 SELECT doc_id, email_table_id, document_type, document_name, is_valid 
-                FROM documents_registry WHERE email_table_id = %s ORDER BY doc_id
+                FROM documents WHERE email_table_id = %s ORDER BY doc_id
             """, (email_table_id,))
             doc_rows = cur.fetchall()
             documents_res = [
@@ -806,7 +891,7 @@ async def get_full_email_registry(email_table_id: int):
             # 5. Fetch markdowns
             cur.execute("""
                 SELECT md_id, email_table_id, doc_id, content_md 
-                FROM markdowns_registry WHERE email_table_id = %s ORDER BY md_id
+                FROM markdown_contents WHERE email_table_id = %s ORDER BY md_id
             """, (email_table_id,))
             md_rows = cur.fetchall()
             markdowns_res = [
@@ -1100,3 +1185,164 @@ async def list_all_domains():
             ]
     finally:
         conn.close()
+
+
+# ──────────────────────────────────────────────────────────────
+#  SUBMIT-EMAIL (UI-facing multipart upload endpoint)
+# ──────────────────────────────────────────────────────────────
+@router.post("/submit-email", tags=["emails"])
+async def submit_email(
+    client_name: str = Form(...),
+    client_emails: str = Form(""),
+    user_name: str = Form(...),
+    user_email: str = Form(...),
+    email_body_text: str = Form(...),
+    signature: str = Form(""),
+    files: List[UploadFile] = File(...),
+):
+    """Accept a multipart form upload from the UI, create an email record
+    via the internal API, and publish to the processing queue."""
+
+    # ── Guard: only one upload at a time ──────────────────────
+    current_state = get_ui_state_copy()
+    if current_state["status"] in ("uploading", "processing"):
+        raise HTTPException(
+            status_code=409,
+            detail="Another document is already being processed. Please wait until it completes.",
+        )
+
+    ensure_processing_queue_ready()
+
+    set_ui_state(
+        status="uploading",
+        message="Uploading document...",
+        analysis=None,
+        invalid_doc_id=None,
+        active_email_table_id=None,
+        active_md_id=None,
+    )
+
+    # ── Read and validate uploaded files ──────────────────────
+    documents = []
+    try:
+        for f in files:
+            content = await f.read()
+            document_type = normalize_document_type(f.filename)
+            documents.append({
+                "document_base64": base64.b64encode(content).decode("utf-8"),
+                "document_type": document_type,
+                "document_name": f.filename,
+                "is_valid": True,
+            })
+    except HTTPException:
+        set_ui_state(
+            status="error",
+            message="The uploaded file type is not supported.",
+        )
+        raise
+    except Exception as e:
+        set_ui_state(
+            status="error",
+            message="Failed to read the uploaded file(s).",
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to read uploaded files: {str(e)}",
+        )
+
+    # ── Build payload for internal email-creation API ─────────
+    payload = {
+        "client_name": client_name,
+        "client_emails": [e.strip() for e in client_emails.split(",") if e.strip()],
+        "user_name": user_name,
+        "user_email": user_email,
+        "email_body_text": email_body_text,
+        "signature": signature,
+        "documents": documents,
+    }
+
+    # ── Call the internal /api/v1/emails endpoint ─────────────
+    try:
+        email_resp = requests.post(
+            f"{EMAIL_API_BASE}/emails",
+            json=payload,
+            timeout=60,
+        )
+        email_resp.raise_for_status()
+        email_data = email_resp.json()
+    except requests.HTTPError:
+        try:
+            error_body = email_resp.json()
+        except Exception:
+            error_body = email_resp.text
+        set_ui_state(
+            status="error",
+            message="We could not create the email record for this document.",
+        )
+        raise HTTPException(
+            status_code=email_resp.status_code,
+            detail={
+                "message": "Email creation API returned an error",
+                "downstream_response": error_body,
+            },
+        )
+    except Exception as e:
+        set_ui_state(
+            status="error",
+            message="The email service is not reachable right now.",
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to call email creation API: {str(e)}",
+        )
+
+    # ── Extract email_table_id from response ──────────────────
+    try:
+        email_table_id = email_data["email"]["email_table_id"]
+    except KeyError:
+        set_ui_state(
+            status="error",
+            message="The email service returned an unexpected response.",
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": "Email API response missing email_table_id",
+                "response": email_data,
+            },
+        )
+
+    # ── Publish to processing queue (retry once) ──────────────
+    try:
+        publish_to_queue(PROCESSING_QUEUE, {"email_table_id": email_table_id})
+    except Exception:
+        try:
+            publish_to_queue(PROCESSING_QUEUE, {"email_table_id": email_table_id})
+        except Exception as e:
+            traceback.print_exc()
+            set_ui_state(
+                status="error",
+                message="The document was uploaded, but processing could not be started.",
+                active_email_table_id=email_table_id,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": "Email was created, but queue publish failed",
+                    "email_table_id": email_table_id,
+                    "error_type": type(e).__name__,
+                    "error": repr(e),
+                },
+            )
+
+    # ── Success ───────────────────────────────────────────────
+    set_ui_state(
+        status="processing",
+        message="Processing document and waiting for validation/analysis...",
+        active_email_table_id=email_table_id,
+    )
+
+    return {
+        "message": "Upload accepted. Processing has started.",
+        "status": "processing",
+    }

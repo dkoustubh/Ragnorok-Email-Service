@@ -7,6 +7,7 @@ import time
 import re
 import threading
 import requests
+from datetime import datetime
 from pathlib import Path
 from loguru import logger
 import config.settings as settings
@@ -74,10 +75,49 @@ def get_display_width(text: str) -> int:
     return width
 
 
+def truncate_ansi(s: str, max_w: int) -> str:
+    """Truncate string s containing ANSI sequences to max_w display width, keeping ANSI codes."""
+    res = []
+    w = 0
+    i = 0
+    n = len(s)
+    ansi_regex = re.compile(r'^\x1b\[[0-9;]*[a-zA-Z]')
+    
+    while i < n:
+        # Check if there is an ANSI sequence starting at i
+        match = ansi_regex.match(s, i)
+        if match:
+            seq = match.group(0)
+            res.append(seq)
+            i += len(seq)
+            continue
+        
+        # Non-ANSI character
+        char = s[i]
+        o = ord(char)
+        char_w = 2 if (0x1F300 <= o <= 0x1F9FF) or (0x2600 <= o <= 0x27BF) or (0x2300 <= o <= 0x23FF) or (0x2B50 <= o <= 0x2B55) or (0x4E00 <= o <= 0x9FFF) else 1
+        if w + char_w > max_w:
+            res.append(RESET)
+            break
+        res.append(char)
+        w += char_w
+        i += 1
+    return "".join(res)
+
+
 def pad_line(left_part: str, right_part: str, total_width: int) -> str:
-    """Pad the middle of a line with spaces so total width matches total_width."""
+    """Pad the middle of a line with spaces so total width matches total_width. Truncates left_part if it exceeds width."""
     lw = get_display_width(left_part)
     rw = get_display_width(right_part)
+    
+    if lw + rw > total_width:
+        allowed_lw = total_width - rw
+        if allowed_lw > 3:
+            left_part = truncate_ansi(left_part, allowed_lw - 3) + "..."
+        else:
+            left_part = truncate_ansi(left_part, allowed_lw)
+        lw = get_display_width(left_part)
+        
     spaces_needed = total_width - lw - rw
     if spaces_needed < 0:
         spaces_needed = 0
@@ -227,21 +267,70 @@ def prompt_email() -> str:
     while True:
         print_header()
         print(f"{BOLD}First-Time Setup: Sales Account Mapping{RESET}")
-        print("Please enter your active Sales Email ID (Outlook/Gmail).")
+        print("Please enter your active Sales Email ID (must end with @ats-group.com).")
         print("This will register this machine to your account.\n")
         
         email = input(f"» {BOLD}Email ID:{RESET} ").strip()
         
-        # Simple email regex validation
-        if re.match(r"^[^@]+@[^@]+\.[^@]+$", email):
+        # Enforce @ats-group.com suffix strictly
+        if re.match(r"^[^@]+@ats-group\.com$", email.lower()):
             # Save it to .env
             _save_email_to_env(email)
             print(f"\n{GREEN}[OK] Email verified and saved! Starting Sales Agent...{RESET}")
             time.sleep(1.5)
             return email
         else:
-            print(f"\n{RED}[ERROR] Invalid email address format. Please try again.{RESET}")
+            print(f"\n{RED}[ERROR] Invalid email address. Suffix must strictly be @ats-group.com.{RESET}")
             time.sleep(2)
+            print(CLEAR_SCREEN, end="")
+
+
+def prompt_initial_import_scope() -> dict:
+    """Prompt the user to configure the scope of the first-time email import."""
+    while True:
+        print_header()
+        print(f"{BOLD}First-Time Setup: Configure Initial Email Import Scope{RESET}")
+        print("Please choose how the agent should perform the initial scan of your Inbox.")
+        print("This scope applies ONLY to the very first scan to populate your local database.\n")
+        print(f" {BOLD}1) Custom Count{RESET}   - Scan a specific number of latest emails (e.g. 500)")
+        print(f" {BOLD}2) By Start Date{RESET}  - Scan all emails received on or after a date (DDMMYY)")
+        print(f" {BOLD}3) All Emails{RESET}     - Scan the entire Inbox (Warning: may take time if inbox is huge)\n")
+        
+        choice = input(f"» {BOLD}Enter choice (1, 2, or 3):{RESET} ").strip()
+        
+        if choice == "1":
+            print()
+            count_str = input(f"» {BOLD}Enter number of latest emails to scan:{RESET} ").strip()
+            if count_str.isdigit() and int(count_str) > 0:
+                val = int(count_str)
+                print(f"\n{GREEN}[OK] Configured to scan the latest {val} emails on first run.{RESET}")
+                time.sleep(1.5)
+                return {"mode": "count", "value": str(val)}
+            else:
+                print(f"\n{RED}[ERROR] Invalid count. Please enter a positive integer.{RESET}")
+                time.sleep(1.5)
+                print(CLEAR_SCREEN, end="")
+        elif choice == "2":
+            print()
+            date_str = input(f"» {BOLD}Enter start date (DDMMYY, e.g. 150626 for June 15, 2026):{RESET} ").strip()
+            if len(date_str) == 6 and date_str.isdigit():
+                try:
+                    time_parsed = datetime.strptime(date_str, "%d%m%y")
+                    print(f"\n{GREEN}[OK] Configured to scan emails starting from {time_parsed.strftime('%Y-%m-%d')}.{RESET}")
+                    time.sleep(1.5)
+                    return {"mode": "date", "value": date_str}
+                except ValueError:
+                    pass
+            print(f"\n{RED}[ERROR] Invalid date format. Please use DDMMYY.{RESET}")
+            time.sleep(1.5)
+            print(CLEAR_SCREEN, end="")
+        elif choice == "3":
+            print(f"\n{GREEN}[OK] Configured to scan all emails in your Inbox.{RESET}")
+            time.sleep(1.5)
+            return {"mode": "all", "value": "all"}
+        else:
+            print(f"\n{RED}[ERROR] Invalid choice. Please select 1, 2, or 3.{RESET}")
+            time.sleep(1.5)
             print(CLEAR_SCREEN, end="")
 
 
@@ -264,9 +353,8 @@ def _save_email_to_env(email: str):
 
 
 class Dashboard:
-    def __init__(self, monitored_email: str, forward_email: str):
+    def __init__(self, monitored_email: str):
         self.monitored_email = monitored_email
-        self.forward_email = forward_email
         self.checkpoints = {
             "env": {"status": "loading", "label": "Environment Configuration"},
             "db": {"status": "loading", "label": "SQLite Deduplication Database"},
@@ -274,7 +362,8 @@ class Dashboard:
             "poller": {"status": "loading", "label": "Interception Loop Status"},
         }
         self.logs = []
-        self.view = "main"  # "main" or "diagnostics"
+        self.tui_logs = []
+        self.view = "main"  # "main", "diagnostics", or "logs"
         
         # Local agent metrics
         self.emails_checked = 0
@@ -282,6 +371,14 @@ class Dashboard:
         self.uploads_success = 0
         self.last_scanned = "Never"
         self.last_synced = "Never"
+        
+        # Last Ingested Email Metadata
+        self.last_email_sender = "N/A"
+        self.last_email_subject = "N/A"
+        self.last_email_time = "N/A"
+        self.last_email_attachments = "None"
+        self.last_email_attachment_count = 0
+        self.last_email_attachment_types = "None"
         
         # Remote central server stats
         self.server_stats = {"total_emails": "N/A", "total_attachments": "N/A", "storage_bytes": 0}
@@ -300,6 +397,16 @@ class Dashboard:
         if name in self.checkpoints:
             self.checkpoints[name]["status"] = status
             self.draw()
+
+    def add_system_log(self, message: str):
+        """Append a loguru system log message to the memory buffer."""
+        clean_msg = message.strip()
+        if clean_msg:
+            self.tui_logs.append(clean_msg)
+            if len(self.tui_logs) > 100:
+                self.tui_logs.pop(0)
+            if self.view == "logs":
+                self.draw()
 
     def add_log(self, status_char: str, message: str):
         """Add message to the live scroll view.
@@ -353,8 +460,18 @@ class Dashboard:
                             sys.stdout.flush()
                             print(f"\n{RED}Exiting Sales Agent gracefully...{RESET}\n")
                             os._exit(0)
-                        elif ch == b'\x1a':
-                            self.toggle_view()
+                        elif ch == b'\x1a': # Ctrl+Z
+                            if self.view == "diagnostics":
+                                self.view = "main"
+                            else:
+                                self.view = "diagnostics"
+                            self.draw()
+                        elif ch == b'\x0c': # Ctrl+L
+                            if self.view == "logs":
+                                self.view = "main"
+                            else:
+                                self.view = "logs"
+                            self.draw()
                         elif ch == b'\x10':  # Ctrl+P: Pause / Resume
                             if not self.is_stopped:
                                 self.is_paused = not self.is_paused
@@ -401,34 +518,33 @@ class Dashboard:
         
         if self.view == "main":
             # --- MAIN LOG VIEW ---
-            # Header
-            print(f"{CYAN}{BOLD}╭───────────────────────────────────────────────────────────╮{RESET}")
-            print(f"{CYAN}{BOLD}│{RESET}            {spinner_char}  {BOLD}{WHITE}RAGNAROK SALES AGENT {BRIGHT_GREEN}● ACTIVE{RESET}  {spinner_char}            {CYAN}{BOLD}│{RESET}")
-            print(f"{CYAN}{BOLD}╰───────────────────────────────────────────────────────────╯{RESET}")
+            # Header Box (unified 70 columns inside)
+            header_content = pad_line(f"            {spinner_char}  {BOLD}{WHITE}RAGNAROK SALES AGENT {BRIGHT_GREEN}● ACTIVE{RESET}  {spinner_char}", "", 70)
+            print(f"{CYAN}{BOLD}╭{'─' * 70}╮{RESET}")
+            print(f"{CYAN}{BOLD}│{RESET}{header_content}{CYAN}{BOLD}│{RESET}")
+            print(f"{CYAN}{BOLD}╰{'─' * 70}╯{RESET}")
             
-            # Profile & Checkpoints Box
-            print(make_top_border("Connection Profile & Status", 59, CYAN))
-            p1 = pad_line(f"  {BRIGHT_CYAN}●{RESET} Account Email : {self.monitored_email}", "", 59)
-            p2 = pad_line(f"  {BRIGHT_CYAN}●{RESET} Forward To     : {self.forward_email}", "", 59)
+            # Connection Profile & Status Box
+            print(make_top_border("Connection Profile & Status", 70, CYAN))
+            p1 = pad_line(f"  {BRIGHT_CYAN}●{RESET} Account Email : {self.monitored_email}", "", 70)
             server_total = self.server_stats.get("total_emails", "N/A")
             server_host = settings.API_INGEST_URL.split("/api")[0]
-            p3 = pad_line(f"  {BRIGHT_CYAN}●{RESET} Central Server : {server_host} (Total Ingested: {server_total})", "", 59)
+            p3 = pad_line(f"  {BRIGHT_CYAN}●{RESET} Central Server : {server_host} (Total Ingested: {server_total})", "", 70)
             print(f"{CYAN}{BOLD}│{RESET}{p1}{CYAN}{BOLD}│{RESET}")
-            print(f"{CYAN}{BOLD}│{RESET}{p2}{CYAN}{BOLD}│{RESET}")
             print(f"{CYAN}{BOLD}│{RESET}{p3}{CYAN}{BOLD}│{RESET}")
             
-            print(make_middle_divider("Checkpoints", 59, CYAN))
+            print(make_middle_divider("Checkpoints", 70, CYAN))
             
             cp_env = format_checkpoint_item("Env Config", self.checkpoints["env"]["status"], f"{BRIGHT_CYAN}●{RESET}")
             cp_db = format_checkpoint_item("SQLite DB", self.checkpoints["db"]["status"], f"{BRIGHT_CYAN}●{RESET}")
             cp_out = format_checkpoint_item("Outlook App", self.checkpoints["outlook"]["status"], f"{BRIGHT_CYAN}●{RESET}")
             cp_poll = format_checkpoint_item("Sync Loop", self.checkpoints["poller"]["status"], f"{BRIGHT_CYAN}●{RESET}")
             
-            line_cp1 = f"  {cp_env}   {cp_db}  "
-            line_cp2 = f"  {cp_out}   {cp_poll}  "
+            line_cp1 = pad_line(f"  {cp_env}", f"{cp_db}  ", 70)
+            line_cp2 = pad_line(f"  {cp_out}", f"{cp_poll}  ", 70)
             print(f"{CYAN}{BOLD}│{RESET}{line_cp1}{CYAN}{BOLD}│{RESET}")
             print(f"{CYAN}{BOLD}│{RESET}{line_cp2}{CYAN}{BOLD}│{RESET}")
-            print(make_bottom_border(59, CYAN))
+            print(make_bottom_border(70, CYAN))
             
             # Get SQLite counts
             local_stats = get_stats()
@@ -451,29 +567,41 @@ class Dashboard:
             yesterday_str = f"{local_stats['yesterday']}"
             week_str = f"{local_stats['week']}"
 
-            # Metrics Box
-            print(make_split_top_border(23, 35, BLUE))
-            header_left = pad_line(f" {BOLD}EMAIL SYNC STATS{RESET}", "", 23)
-            header_right = pad_line(f" {BOLD}SCANNER ACTIVITY DETAILS{RESET}", "", 35)
+            # Metrics Box (Split 32 and 37 inside columns -> 32 + 1 + 37 = 70 inside width)
+            print(make_split_top_border(32, 37, BLUE))
+            header_left = pad_line(f" {BOLD}EMAIL SYNC STATS{RESET}", "", 32)
+            header_right = pad_line(f" {BOLD}SCANNER ACTIVITY DETAILS{RESET}", "", 37)
             print(f"{BLUE}{BOLD}│{RESET}{header_left}{BLUE}{BOLD}│{RESET}{header_right}{BLUE}{BOLD}│{RESET}")
             
-            print(make_split_middle_divider(23, 35, BLUE))
+            print(make_split_middle_divider(32, 37, BLUE))
             
-            stat_today = pad_line("  Today     :", f"{BRIGHT_GREEN}{today_str}{RESET}     ", 23)
-            stat_yesterday = pad_line("  Yesterday :", f"{yesterday_str}      ", 23)
-            stat_week = pad_line("  This Week :", f"{BRIGHT_CYAN}{week_str}{RESET}     ", 23)
+            stat_today = pad_line("  Today     :", f"{BRIGHT_GREEN}{today_str}{RESET}     ", 32)
+            stat_yesterday = pad_line("  Yesterday :", f"{yesterday_str}      ", 32)
+            stat_week = pad_line("  This Week :", f"{BRIGHT_CYAN}{week_str}{RESET}     ", 32)
             
-            act_scan = pad_line("  Last Scan :", f"{self.last_scanned:<19}", 35)
-            act_sync = pad_line("  Last Sync :", f"{self.last_synced:<19}", 35)
-            act_status = pad_line("  Status    :", f"{status_colored:<28}", 35)
+            act_scan = pad_line("  Last Scan :", f"{self.last_scanned:<19}", 37)
+            act_sync = pad_line("  Last Sync :", f"{self.last_synced:<19}", 37)
+            act_status = pad_line("  Status    :", f"{status_colored:<28}", 37)
             
             print(f"{BLUE}{BOLD}│{RESET}{stat_today}{BLUE}{BOLD}│{RESET}{act_scan}{BLUE}{BOLD}│{RESET}")
             print(f"{BLUE}{BOLD}│{RESET}{stat_yesterday}{BLUE}{BOLD}│{RESET}{act_sync}{BLUE}{BOLD}│{RESET}")
             print(f"{BLUE}{BOLD}│{RESET}{stat_week}{BLUE}{BOLD}│{RESET}{act_status}{BLUE}{BOLD}│{RESET}")
             
-            print(make_split_bottom_border(23, 35, BLUE))
+            print(make_split_bottom_border(32, 37, BLUE))
             
-            # Rendering countdown bar or paused/stopped status
+            # Last Ingested Email Details Box (unified 70 inside width)
+            print(make_top_border("Last Ingested Email From Outlook", 70, GREEN))
+            p_time = pad_line(f"  {BRIGHT_GREEN}●{RESET} Received Time : {self.last_email_time}", "", 70)
+            p_sender = pad_line(f"  {BRIGHT_GREEN}●{RESET} Sender Name   : {self.last_email_sender}", "", 70)
+            p_subject = pad_line(f"  {BRIGHT_GREEN}●{RESET} Subject       : {self.last_email_subject}", "", 70)
+            p_attach = pad_line(f"  {BRIGHT_GREEN}●{RESET} Attachments   : {self.last_email_attachments}", f"({self.last_email_attachment_count} files - {self.last_email_attachment_types})  ", 70)
+            print(f"{GREEN}{BOLD}│{RESET}{p_time}{GREEN}{BOLD}│{RESET}")
+            print(f"{GREEN}{BOLD}│{RESET}{p_sender}{GREEN}{BOLD}│{RESET}")
+            print(f"{GREEN}{BOLD}│{RESET}{p_subject}{GREEN}{BOLD}│{RESET}")
+            print(f"{GREEN}{BOLD}│{RESET}{p_attach}{GREEN}{BOLD}│{RESET}")
+            print(make_bottom_border(70, GREEN))
+
+            # Rendering countdown bar or paused/stopped status inside a yellow-bordered box of width 70
             if not self.is_paused and not self.is_stopped:
                 rem = self.seconds_remaining
                 total = settings.CHECK_INTERVAL
@@ -481,28 +609,27 @@ class Dashboard:
                 if rem > total: rem = total
                 ratio = rem / total
                 
-                bar = make_gradient_bar(ratio, 30)
+                bar = make_gradient_bar(ratio, 35)
                 status_lbl = "Auto-Scan Idle" if rem > 40 else ("Scanning Soon" if rem > 15 else "Scan Imminent")
                 lbl_color = BRIGHT_GREEN if rem > 40 else (BRIGHT_CYAN if rem > 15 else BRIGHT_RED)
                 
-                timer_text = pad_line(f"  {BRIGHT_GREEN}●{RESET} {lbl_color}{BOLD}{status_lbl:<15}{RESET} {rem:>2}s {bar}", "", 59)
-                print(f"{timer_text}")
+                timer_text = pad_line(f"  {BRIGHT_GREEN}●{RESET} {lbl_color}{BOLD}{status_lbl:<15}{RESET} {rem:>2}s {bar}", "", 70)
             elif self.is_paused:
-                p_text = pad_line(f"  {BRIGHT_YELLOW}●{RESET}  {BRIGHT_YELLOW}{BOLD}Scanner is PAUSED{RESET} (Press {CYAN}Ctrl+P{RESET} to resume)", "", 59)
-                print(f"{p_text}")
+                timer_text = pad_line(f"  {BRIGHT_YELLOW}●{RESET}  {BRIGHT_YELLOW}{BOLD}Scanner is PAUSED{RESET} (Press {CYAN}Ctrl+P{RESET} to resume)", "", 70)
             else:
-                s_text = pad_line(f"  {BRIGHT_RED}●{RESET}  {BRIGHT_RED}{BOLD}Scanner is STOPPED{RESET} (Press {CYAN}Ctrl+R{RESET} to restart)", "", 59)
-                print(f"{s_text}")
+                timer_text = pad_line(f"  {BRIGHT_RED}●{RESET}  {BRIGHT_RED}{BOLD}Scanner is STOPPED{RESET} (Press {CYAN}Ctrl+R{RESET} to restart)", "", 70)
                 
-            print(f"{DARK_GRAY}─────────────────────────────────────────────────────────────{RESET}")
+            print(make_top_border("Scanner Activity Status", 70, YELLOW))
+            print(f"{YELLOW}{BOLD}│{RESET}{timer_text}{YELLOW}{BOLD}│{RESET}")
+            print(make_bottom_border(70, YELLOW))
             
-            # Activity Logs Box
-            print(make_top_border("Live Activity Log (Scroll)", 59, CYAN))
+            # Activity Logs Box (unified 70 columns inside)
+            print(make_top_border("Live Activity Log (Scroll)", 70, CYAN))
             if not self.logs:
-                line_content = pad_line("  (Waiting for incoming emails...)", "", 59)
+                line_content = pad_line("  (Waiting for incoming emails...)", "", 70)
                 print(f"{CYAN}{BOLD}│{RESET}{line_content}{CYAN}{BOLD}│{RESET}")
                 for _ in range(5):
-                    print(f"{CYAN}{BOLD}│{RESET}{' ' * 59}{CYAN}{BOLD}│{RESET}")
+                    print(f"{CYAN}{BOLD}│{RESET}{' ' * 70}{CYAN}{BOLD}│{RESET}")
             else:
                 display_logs = self.logs[-6:]
                 while len(display_logs) < 6:
@@ -510,40 +637,59 @@ class Dashboard:
                 
                 for log in display_logs:
                     if not log:
-                        print(f"{CYAN}{BOLD}│{RESET}{' ' * 59}{CYAN}{BOLD}│{RESET}")
+                        print(f"{CYAN}{BOLD}│{RESET}{' ' * 70}{CYAN}{BOLD}│{RESET}")
                     else:
-                        line_content = pad_line("  " + log, "", 59)
+                        line_content = pad_line("  " + log, "", 70)
                         print(f"{CYAN}{BOLD}│{RESET}{line_content}{CYAN}{BOLD}│{RESET}")
-            print(make_bottom_border(59, CYAN))
+            print(make_bottom_border(70, CYAN))
             
             # Footer
-            print(f" [Ctrl+Z] Diagnostics  [Ctrl+P] Pause/Resume  [Ctrl+S] Stop")
-            print(f" [Ctrl+R] Force Scan   [Ctrl+Q] Quit")
+            print(f" [Ctrl+Z] Diagnostics  [Ctrl+L] System Logs   [Ctrl+P] Pause/Resume")
+            print(f" [Ctrl+S] Stop         [Ctrl+R] Force Scan    [Ctrl+Q] Quit")
+            
+        elif self.view == "logs":
+            # --- SYSTEM LOGS VIEW ---
+            print(f"{MAGENTA}{BOLD}======================================================================{RESET}\033[K")
+            print(f"{MAGENTA}{BOLD}  RAGNAROK LIVE SYSTEM LOGS (Press Ctrl+L to return to Dashboard)     {RESET}\033[K")
+            print(f"{MAGENTA}{BOLD}======================================================================{RESET}\033[K\n")
+            
+            # Print latest 25 log lines
+            log_slice = self.tui_logs[-25:]
+            while len(log_slice) < 25:
+                log_slice.insert(0, "")
+                
+            for log in log_slice:
+                print(f"{log}\033[K")
+                
+            print(f"\n{MAGENTA}{BOLD}======================================================================{RESET}\033[K")
+            print(f" [Ctrl+L] Back to Dashboard   [Ctrl+Q] Quit\033[K")
+            print(f"{MAGENTA}{BOLD}======================================================================{RESET}\033[K")
             
         else:
             # --- DIAGNOSTICS VIEW ---
-            print(f"{PURPLE}{BOLD}╭───────────────────────────────────────────────────────────╮{RESET}")
-            print(f"{PURPLE}{BOLD}│{RESET}               {spinner_char}  {BOLD}{WHITE}RAGNAROK TELEMETRY FLOW{RESET}  {spinner_char}               {PURPLE}{BOLD}│{RESET}")
-            print(f"{PURPLE}{BOLD}╰───────────────────────────────────────────────────────────╯{RESET}")
+            header_content = pad_line(f"               {spinner_char}  {BOLD}{WHITE}RAGNAROK TELEMETRY FLOW{RESET}  {spinner_char}", "", 70)
+            print(f"{PURPLE}{BOLD}╭{'─' * 70}╮{RESET}")
+            print(f"{PURPLE}{BOLD}│{RESET}{header_content}{PURPLE}{BOLD}│{RESET}")
+            print(f"{PURPLE}{BOLD}╰{'─' * 70}╯{RESET}")
             
             # User Profile Box
-            print(make_top_border("User Profile", 59, PURPLE))
-            p_email = pad_line(f"  {BRIGHT_PURPLE}●{RESET} Monitored Email : {self.monitored_email}", "", 59)
+            print(make_top_border("User Profile", 70, PURPLE))
+            p_email = pad_line(f"  {PURPLE}●{RESET} Monitored Email : {self.monitored_email}", "", 70)
             print(f"{PURPLE}{BOLD}│{RESET}{p_email}{PURPLE}{BOLD}│{RESET}")
-            print(make_bottom_border(59, PURPLE))
+            print(make_bottom_border(70, PURPLE))
             
-            # Local & Server metrics split box
-            print(make_split_top_border(28, 30, PURPLE))
+            # Local & Server metrics split box (33 + 1 + 36 = 70 inside width)
+            print(make_split_top_border(33, 36, PURPLE))
             
-            hdr_left = pad_line(f" {BOLD}LOCAL AGENT METRICS{RESET}", "", 28)
-            hdr_right = pad_line(f" {BOLD}CENTRAL SERVER METRICS{RESET}", "", 30)
+            hdr_left = pad_line(f" {BOLD}LOCAL AGENT METRICS{RESET}", "", 33)
+            hdr_right = pad_line(f" {BOLD}CENTRAL SERVER METRICS{RESET}", "", 36)
             print(f"{PURPLE}{BOLD}│{RESET}{hdr_left}{PURPLE}{BOLD}│{RESET}{hdr_right}{PURPLE}{BOLD}│{RESET}")
             
-            print(make_split_middle_divider(28, 30, PURPLE))
+            print(make_split_middle_divider(33, 36, PURPLE))
             
-            m_chk = pad_line(f"  Mails Checked: {self.emails_checked}", "", 28)
-            m_rfq = pad_line(f"  RFQs Detected: {self.rfqs_detected}", "", 28)
-            m_upl = pad_line(f"  API Uploads  : {self.uploads_success}", "", 28)
+            m_chk = pad_line(f"  Mails Checked: {self.emails_checked}", "", 33)
+            m_rfq = pad_line(f"  RFQs Detected: {self.rfqs_detected}", "", 33)
+            m_upl = pad_line(f"  API Uploads  : {self.uploads_success}", "", 33)
             
             server_state = self.server_stats.get("total_emails")
             api_reachable = isinstance(server_state, int)
@@ -554,15 +700,15 @@ class Dashboard:
             else:
                 storage_str = "N/A"
                 
-            s_mail = pad_line(f"  Total DB Emails: {self.server_stats.get('total_emails', 'N/A')}", "", 30)
-            s_att = pad_line(f"  Total Attachments: {self.server_stats.get('total_attachments', 'N/A')}", "", 30)
-            s_size = pad_line(f"  Database Size   : {storage_str}", "", 30)
+            s_mail = pad_line(f"  Total DB Emails: {self.server_stats.get('total_emails', 'N/A')}", "", 36)
+            s_att = pad_line(f"  Total Attachments: {self.server_stats.get('total_attachments', 'N/A')}", "", 36)
+            s_size = pad_line(f"  Database Size   : {storage_str}", "", 36)
             
             print(f"{PURPLE}{BOLD}│{RESET}{m_chk}{PURPLE}{BOLD}│{RESET}{s_mail}{PURPLE}{BOLD}│{RESET}")
             print(f"{PURPLE}{BOLD}│{RESET}{m_rfq}{PURPLE}{BOLD}│{RESET}{s_att}{PURPLE}{BOLD}│{RESET}")
             print(f"{PURPLE}{BOLD}│{RESET}{m_upl}{PURPLE}{BOLD}│{RESET}{s_size}{PURPLE}{BOLD}│{RESET}")
             
-            print(make_split_bottom_border(28, 30, PURPLE))
+            print(make_split_bottom_border(33, 36, PURPLE))
             
             # Connection states for diagram
             outlook_status = self.checkpoints["outlook"]["status"]
@@ -598,9 +744,12 @@ class Dashboard:
             a2 = get_arrow(db_status, "ok" if api_reachable else "failed")
             a3 = get_arrow("ok" if api_reachable else "failed", "ok" if api_reachable else "failed")
             
-            line1 = "       Outlook " + a1 + " SQLite " + a2 + " Ingest API " + a3 + " RabbitMQ      "
+            # 70 columns inside width diagram formatting
+            line1_raw = f"  Outlook {a1} SQLite {a2} Ingest API {a3} RabbitMQ"
+            line1 = pad_line(f"     {line1_raw}", "", 70)
             
-            line2 = "      " + outlook_tag + "          " + db_tag + "      " + api_tag + "    " + rabbitmq_tag + " "
+            line2_raw = f"  {outlook_tag}        {db_tag}    {api_tag}  {rabbitmq_tag}"
+            line2 = pad_line(f"     {line2_raw}", "", 70)
             
             pg_status = "ok" if api_reachable else "failed"
             wk_status = "ok" if api_reachable else "failed"
@@ -608,29 +757,32 @@ class Dashboard:
             ar_mq_wk = get_reverse_arrow("ok" if api_reachable else "failed", wk_status)
             
             v_color = BRIGHT_GREEN if (api_reachable and wk_status == "ok") else BRIGHT_RED
-            line3 = " " * 53 + v_color + "│" + RESET + "     "
             
-            line4 = " " * 13 + "PostgreSQL " + ar_wk_pg + " Worker " + v_color + ar_mq_wk + "────────┘" + RESET + "            "
+            line3 = pad_line(f"                                                    {v_color}│{RESET}", "", 70)
             
-            line5 = " " * 14 + postgres_tag + "      " + worker_tag + "                       "
+            line4_raw = f"          PostgreSQL {ar_wk_pg} Worker {v_color}{ar_mq_wk}────────┘{RESET}"
+            line4 = pad_line(f"     {line4_raw}", "", 70)
             
-            line6 = pad_line(f"  Pipeline Health Status : {pipeline_status}", "", 59)
+            line5_raw = f"          {postgres_tag}      {worker_tag}"
+            line5 = pad_line(f"     {line5_raw}", "", 70)
+            
+            line6 = pad_line(f"  Pipeline Health Status : {pipeline_status}", "", 70)
             
             # Draw pipeline flow box
-            print(make_top_border("Ingestion Pipeline Diagnostics", 59, PURPLE))
-            print(f"{PURPLE}{BOLD}│{RESET}{' ' * 59}{PURPLE}{BOLD}│{RESET}")
+            print(make_top_border("Ingestion Pipeline Diagnostics", 70, PURPLE))
+            print(f"{PURPLE}{BOLD}│{RESET}{' ' * 70}{PURPLE}{BOLD}│{RESET}")
             print(f"{PURPLE}{BOLD}│{RESET}{line1}{PURPLE}{BOLD}│{RESET}")
             print(f"{PURPLE}{BOLD}│{RESET}{line2}{PURPLE}{BOLD}│{RESET}")
             print(f"{PURPLE}{BOLD}│{RESET}{line3}{PURPLE}{BOLD}│{RESET}")
             print(f"{PURPLE}{BOLD}│{RESET}{line4}{PURPLE}{BOLD}│{RESET}")
             print(f"{PURPLE}{BOLD}│{RESET}{line5}{PURPLE}{BOLD}│{RESET}")
-            print(f"{PURPLE}{BOLD}│{RESET}{' ' * 59}{PURPLE}{BOLD}│{RESET}")
+            print(f"{PURPLE}{BOLD}│{RESET}{' ' * 70}{PURPLE}{BOLD}│{RESET}")
             print(f"{PURPLE}{BOLD}│{RESET}{line6}{PURPLE}{BOLD}│{RESET}")
-            print(make_bottom_border(59, PURPLE))
+            print(make_bottom_border(70, PURPLE))
             
             # Footer
-            print(f" [Ctrl+Z] Log View     [Ctrl+P] Pause/Resume  [Ctrl+S] Stop")
-            print(f" [Ctrl+R] Force Scan   [Ctrl+Q] Quit")
+            print(f" [Ctrl+Z] Dashboard    [Ctrl+L] System Logs   [Ctrl+P] Pause/Resume")
+            print(f" [Ctrl+S] Stop         [Ctrl+R] Force Scan    [Ctrl+Q] Quit")
             
         sys.stdout.flush()
 

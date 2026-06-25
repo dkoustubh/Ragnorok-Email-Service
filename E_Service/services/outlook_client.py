@@ -6,7 +6,7 @@ import email
 import time
 from email.header import decode_header
 from loguru import logger
-from config.settings import OUTLOOK_FOLDER, FORWARD_TO, API_INGEST_URL, MONITORED_EMAIL, MAIL_CLIENT_MODE, IMAP_HOST, IMAP_PORT, IMAP_PASSWORD
+from config.settings import OUTLOOK_FOLDER, API_INGEST_URL, MONITORED_EMAIL, MAIL_CLIENT_MODE, IMAP_HOST, IMAP_PORT, IMAP_PASSWORD
 
 
 def get_safe_property(item, name, default=""):
@@ -92,6 +92,17 @@ def get_outlook():
 
     # On Windows: Always use Outlook Desktop COM (never silently fall back to IMAP)
     if os.name == "nt" and mode != "imap":
+        # Automatically launch Outlook GUI if it's closed
+        try:
+            import subprocess
+            output = subprocess.check_output('tasklist /FI "IMAGENAME eq outlook.exe"', shell=True).decode(errors='ignore')
+            if "outlook.exe" not in output.lower():
+                logger.info("Outlook GUI process not detected. Launching Outlook Desktop App...")
+                subprocess.Popen('start outlook', shell=True)
+                time.sleep(5)
+        except Exception as e:
+            logger.warning(f"Error checking/launching Outlook GUI: {e}")
+
         try:
             import pythoncom
             import win32com.client
@@ -160,6 +171,8 @@ def get_inbox_emails(namespace):
     """Retrieve the latest emails from the configured Inbox folder."""
     if namespace.mode == "outlook":
         inbox = None
+        
+        # 1. Try to find the folder directly matching monitored email name
         if MONITORED_EMAIL:
             for folder in namespace.outlook_namespace.Folders:
                 if MONITORED_EMAIL.lower() in folder.Name.lower():
@@ -168,8 +181,38 @@ def get_inbox_emails(namespace):
                         break
                     except Exception:
                         pass
+                        
+        # 2. Try to find the Inbox folder via Accounts SmtpAddress
+        if inbox is None and MONITORED_EMAIL:
+            try:
+                for account in namespace.outlook_namespace.Accounts:
+                    if account.SmtpAddress and MONITORED_EMAIL.lower() in account.SmtpAddress.lower():
+                        delivery_store = account.DeliveryStore
+                        inbox = delivery_store.GetDefaultFolder(6)
+                        break
+            except Exception as e:
+                logger.debug(f"Failed to find inbox via Accounts list: {e}")
+                
+        # 3. Try to find via Store DisplayName
+        if inbox is None and MONITORED_EMAIL:
+            try:
+                for store in namespace.outlook_namespace.Stores:
+                    if store.DisplayName and MONITORED_EMAIL.lower() in store.DisplayName.lower():
+                        inbox = store.GetDefaultFolder(6)
+                        break
+            except Exception as e:
+                logger.debug(f"Failed to find inbox via Stores list: {e}")
+
+        # 4. If still not found and MONITORED_EMAIL was specified, raise strict exception
         if inbox is None:
-            inbox = namespace.outlook_namespace.GetDefaultFolder(6)  # olFolderInbox = 6
+            if MONITORED_EMAIL:
+                raise Exception(
+                    f"Strict Ingestion Error: Mailbox for '{MONITORED_EMAIL}' was not found in Outlook.\n"
+                    f"Please verify that this account is added in your Outlook Desktop App."
+                )
+            else:
+                inbox = namespace.outlook_namespace.GetDefaultFolder(6)  # olFolderInbox = 6
+                
         messages = inbox.Items
         messages.Sort("[ReceivedTime]", True)
         return messages
@@ -312,108 +355,65 @@ def read_email(mail_item) -> dict:
         }
 
 
-def forward_email(mail_item) -> bool:
-    """Forward the email details via SMTP (IMAP mode) or default Outlook Mail (Outlook mode)."""
-    try:
-        if isinstance(mail_item, tuple):
-            import smtplib
-            from email.mime.multipart import MIMEMultipart
-            from email.mime.text import MIMEText
 
-            msg_id, imap_client = mail_item
-            data_dict = _read_imap_email(msg_id, imap_client)
-
-            # Auto-resolve SMTP server details
-            domain = MONITORED_EMAIL.split("@")[-1].lower()
-            smtp_host = "smtp.gmail.com"
-            if any(d in domain for d in ("outlook", "hotmail", "office365", "live.com")):
-                smtp_host = "smtp.office365.com"
-
-            smtp_port = 587
-
-            fwd_msg = MIMEMultipart()
-            fwd_msg["From"] = MONITORED_EMAIL
-            fwd_msg["To"] = FORWARD_TO
-            fwd_msg["Subject"] = f"FW: {data_dict['subject']}"
-
-            body = (
-                f"---------- Forwarded message ---------\n"
-                f"From: {data_dict['sender']}\n"
-                f"Date: {data_dict['received_time']}\n"
-                f"Subject: {data_dict['subject']}\n\n"
-                f"{data_dict['body']}"
-            )
-            fwd_msg.attach(MIMEText(body, "plain"))
-
-            # Re-attach original files
-            for att in data_dict.get("_attachments_parts", []):
-                fwd_msg.attach(att["part"])
-
-            # Connect and dispatch
-            server = smtplib.SMTP(smtp_host, smtp_port)
-            server.starttls()
-            server.login(MONITORED_EMAIL, IMAP_PASSWORD)
-            server.sendmail(MONITORED_EMAIL, FORWARD_TO, fwd_msg.as_string())
-            server.quit()
-
-            logger.info(f"Forwarded email via SMTP: {data_dict['subject']} -> {FORWARD_TO}")
-            return True
-        else:
-            # Outlook
-            fwd = mail_item.Forward()
-            fwd.Recipients.Add(FORWARD_TO)
-            fwd.Send()
-            logger.info(f"Forwarded email via Outlook: {mail_item.Subject} -> {FORWARD_TO}")
-            return True
-    except Exception as e:
-        logger.error(f"Email forwarding failed: {e}")
-        return False
+def _parse_sender_parts(sender_str: str):
+    """Extract email address and display name from a sender string like 'John Doe <john@example.com>'."""
+    import re
+    match = re.search(r'<(.+?)>', sender_str)
+    email_addr = match.group(1) if match else sender_str
+    name_part = sender_str.split('<')[0].strip().strip('"') if '<' in sender_str else email_addr.split('@')[0]
+    domain = email_addr.split('@')[1] if '@' in email_addr else "Unknown"
+    return email_addr, name_part, domain
 
 
 def upload_to_api(mail_item) -> bool:
-    """Submit the email and attachments directly to the central server ingestion API."""
+    """Submit the email and attachments to the Ragnarok Database API (POST /api/v1/emails)."""
+    import base64
     try:
         if isinstance(mail_item, tuple):
             msg_id, imap_client = mail_item
             data_dict = _read_imap_email(msg_id, imap_client)
 
-            data = {
-                "message_id": str(data_dict["entry_id"]),
-                "sender": str(data_dict["sender"]),
-                "subject": str(data_dict["subject"] or ""),
-                "date": str(data_dict["received_time"]),
-                "body": str(data_dict["body"] or ""),
-                "recipient": str(MONITORED_EMAIL or ""),
-            }
+            sender_str = str(data_dict["sender"])
+            sender_email, sender_name, sender_domain = _parse_sender_parts(sender_str)
 
-            files = []
+            documents = []
             for att in data_dict.get("_attachments_parts", []):
                 part = att["part"]
                 payload = part.get_payload(decode=True)
                 if payload is not None:
-                    files.append(("attachments", (att["name"], payload)))
+                    documents.append({
+                        "document_base64": base64.b64encode(payload).decode("utf-8"),
+                        "document_type": os.path.splitext(att["name"])[1].lstrip(".") or "bin",
+                        "document_name": att["name"],
+                        "is_valid": True
+                    })
 
-            res = requests.post(API_INGEST_URL, data=data, files=files, timeout=60)
-            if res.status_code == 200:
-                logger.info(f"Uploaded via IMAP + API: {data_dict['subject']}")
-                return True
-            else:
-                logger.error(f"API Ingestion returned error code {res.status_code}: {res.text}")
-                return False
-        else:
-            # Outlook COM - safely read utilizing read_email
-            data_dict = read_email(mail_item)
-            
-            data = {
-                "message_id": str(data_dict["entry_id"]),
-                "sender": str(data_dict["sender"]),
-                "subject": str(data_dict["subject"] or ""),
-                "date": str(data_dict["received_time"]),
-                "body": str(data_dict["body"] or ""),
-                "recipient": str(MONITORED_EMAIL or ""),
+            json_payload = {
+                "client_name": sender_domain or sender_name,
+                "client_emails": [sender_email],
+                "user_name": MONITORED_EMAIL.split("@")[0] if MONITORED_EMAIL else "Sales User",
+                "user_email": MONITORED_EMAIL or "",
+                "email_body_text": str(data_dict["body"] or ""),
+                "signature": "",
+                "documents": documents
             }
 
-            files = []
+            res = requests.post(API_INGEST_URL, json=json_payload, timeout=120)
+            if res.status_code == 200:
+                logger.info(f"Uploaded via IMAP + Ragnarok API: {data_dict['subject']}")
+                return True
+            else:
+                logger.error(f"Ragnarok API returned {res.status_code}: {res.text}")
+                return False
+        else:
+            # Outlook COM path
+            data_dict = read_email(mail_item)
+
+            sender_str = str(data_dict["sender"])
+            sender_email, sender_name, sender_domain = _parse_sender_parts(sender_str)
+
+            documents = []
             with tempfile.TemporaryDirectory() as tmpdir:
                 atts_safe = get_attachments_safe(mail_item)
                 for att_info in atts_safe:
@@ -423,90 +423,34 @@ def upload_to_api(mail_item) -> bool:
                         att.SaveAsFile(temp_path)
                         with open(temp_path, "rb") as f:
                             file_content = f.read()
-                        files.append(("attachments", (att_info["name"], file_content)))
+                        documents.append({
+                            "document_base64": base64.b64encode(file_content).decode("utf-8"),
+                            "document_type": os.path.splitext(att_info["name"])[1].lstrip(".") or "bin",
+                            "document_name": att_info["name"],
+                            "is_valid": True
+                        })
                     except Exception as att_err:
                         logger.error(f"Failed to extract attachment {att_info['name']}: {att_err}")
 
-                res = requests.post(API_INGEST_URL, data=data, files=files, timeout=60)
+                json_payload = {
+                    "client_name": sender_domain or sender_name,
+                    "client_emails": [sender_email],
+                    "user_name": MONITORED_EMAIL.split("@")[0] if MONITORED_EMAIL else "Sales User",
+                    "user_email": MONITORED_EMAIL or "",
+                    "email_body_text": str(data_dict["body"] or ""),
+                    "signature": "",
+                    "documents": documents
+                }
+
+                res = requests.post(API_INGEST_URL, json=json_payload, timeout=120)
                 if res.status_code == 200:
-                    logger.info(f"Uploaded via Outlook + API: {data_dict['subject']}")
+                    logger.info(f"Uploaded via Outlook + Ragnarok API: {data_dict['subject']}")
                     return True
                 else:
-                    logger.error(f"API Ingestion returned error code {res.status_code}: {res.text}")
+                    logger.error(f"Ragnarok API returned {res.status_code}: {res.text}")
                     return False
     except Exception as e:
-        logger.error(f"Direct API upload failed: {e}")
+        logger.error(f"Ragnarok API upload failed: {e}")
         return False
 
 
-def send_email_via_outlook(to_email: str, subject: str, body: str) -> bool:
-    """Send an email using Outlook Desktop COM."""
-    try:
-        import win32com.client
-        import pythoncom
-        pythoncom.CoInitialize()
-        outlook = win32com.client.Dispatch("Outlook.Application")
-        mail = outlook.CreateItem(0) # 0 = olMailItem
-        mail.To = to_email
-        mail.Subject = subject
-        mail.Body = body
-        mail.Send()
-        logger.info(f"Successfully sent connection test email via Outlook COM to {to_email}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to send email via Outlook COM: {e}")
-        return False
-
-
-def run_verification_test_bg(dashboard):
-    """Run End-to-End connection verification in a background thread."""
-    import threading
-    from database.repository import set_config
-
-    def verify():
-        try:
-            dashboard.add_log("I", "Starting End-to-End connection test...")
-            token = f"RAGNAROK-TEST-{int(time.time())}"
-            subject = f"Ragnarok Connection Test {token}"
-            body = (
-                f"This is an automated connection test email for Ragnarok Email Service.\n"
-                f"Token: {token}\n"
-                f"Monitored Email: {settings.MONITORED_EMAIL}\n"
-            )
-            
-            dashboard.add_log("B", f"Sending test email to {settings.FORWARD_TO}...")
-            sent = send_email_via_outlook(settings.FORWARD_TO, subject, body)
-            if not sent:
-                dashboard.add_log("R", "Failed to send test email. Ensure Outlook is open.")
-                return
-            
-            dashboard.add_log("G", "Test email sent! Waiting for ingestion...")
-            dashboard.add_log("I", "Gmail sync can take up to 2 minutes. Polling server...")
-            
-            # API endpoint to search:
-            # http://192.168.11.86/api/v1/emails
-            api_url = settings.API_INGEST_URL.replace("/emails/submit", "/emails")
-            
-            max_attempts = 24  # 24 attempts * 10 seconds = 4 minutes max
-            for attempt in range(max_attempts):
-                time.sleep(10)
-                try:
-                    res = requests.get(api_url, params={"subject": token}, timeout=5)
-                    if res.status_code == 200:
-                        data = res.json()
-                        if data.get("total", 0) > 0:
-                            dashboard.add_log("G", "Central Server successfully stored the test email!")
-                            dashboard.add_log("G", "READY: SYSTEM IS E2E FULLY CONNECTED!")
-                            set_config("connection_verified", "true")
-                            return
-                except Exception as e:
-                    logger.debug(f"Verification poll request error: {e}")
-                
-                dashboard.add_log("I", f"Waiting... (Attempt {attempt+1}/{max_attempts})")
-            
-            dashboard.add_log("R", "Verification timeout. Check server logs.")
-        except Exception as e:
-            logger.error(f"Verification test error: {e}")
-            dashboard.add_log("R", f"Verification test error: {e}")
-
-    threading.Thread(target=verify, daemon=True).start()

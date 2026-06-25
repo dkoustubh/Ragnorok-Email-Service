@@ -29,31 +29,12 @@ def init_db():
         if conn:
             conn.close()
 
-    # Create schema in target DB
+    # Create supplementary tables in target DB (ragnarok core tables already exist)
     try:
         conn = get_db_connection()
         with conn.cursor() as cursor:
             cursor.execute("""
-                CREATE TABLE IF NOT EXISTS emails (
-                    id SERIAL PRIMARY KEY,
-                    message_id VARCHAR(512) UNIQUE,
-                    sender VARCHAR(512),
-                    subject TEXT,
-                    received_at TIMESTAMP,
-                    body TEXT,
-                    nas_backup_path VARCHAR(500),
-                    processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    recipient VARCHAR(512),
-                    receiver VARCHAR(512)
-                );
-                CREATE TABLE IF NOT EXISTS attachments (
-                    id SERIAL PRIMARY KEY,
-                    email_id INTEGER REFERENCES emails(id) ON DELETE CASCADE,
-                    filename VARCHAR(512),
-                    content_type VARCHAR(255) DEFAULT 'application/octet-stream',
-                    size INTEGER,
-                    content BYTEA
-                );
+                -- Supplementary tables (do NOT recreate ragnarok core: emails, clients, users, documents)
                 CREATE TABLE IF NOT EXISTS unified_emails (
                     id SERIAL PRIMARY KEY,
                     message_id VARCHAR(512) UNIQUE,
@@ -91,8 +72,6 @@ def init_db():
                     size INTEGER,
                     content BYTEA
                 );
-
-                -- PDF Developer Registry Tables
                 CREATE TABLE IF NOT EXISTS clients_registry (
                     id SERIAL PRIMARY KEY,
                     client_name VARCHAR(255) UNIQUE NOT NULL
@@ -145,7 +124,27 @@ def init_db():
                 );
             """)
             conn.commit()
-            # Auto-migrate: add recipient column if it doesn't exist (existing installs)
+            logger.info("PostgreSQL supplementary tables verified/created successfully.")
+    except Exception as e:
+        logger.error(f"Failed to initialize PostgreSQL schema: {e}")
+    finally:
+        if conn:
+            conn.close()
+
+    # Auto-migrations run independently — even if CREATE TABLE fails above
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cursor:
+            # Add message_id column if missing (legacy installs)
+            cursor.execute("""
+                DO $$ BEGIN
+                    ALTER TABLE emails ADD COLUMN message_id VARCHAR(512) UNIQUE;
+                EXCEPTION WHEN duplicate_column THEN NULL;
+                END $$;
+            """)
+            conn.commit()
+            # Add recipient column if missing
             cursor.execute("""
                 DO $$ BEGIN
                     ALTER TABLE emails ADD COLUMN recipient VARCHAR(512);
@@ -153,7 +152,7 @@ def init_db():
                 END $$;
             """)
             conn.commit()
-            # Auto-migrate: add receiver column if it doesn't exist (existing installs)
+            # Add receiver column if missing
             cursor.execute("""
                 DO $$ BEGIN
                     ALTER TABLE emails ADD COLUMN receiver VARCHAR(512);
@@ -161,15 +160,7 @@ def init_db():
                 END $$;
             """)
             conn.commit()
-            # Auto-migrate: add content_type column if it doesn't exist (existing installs)
-            cursor.execute("""
-                DO $$ BEGIN
-                    ALTER TABLE attachments ADD COLUMN content_type VARCHAR(255) DEFAULT 'application/octet-stream';
-                EXCEPTION WHEN duplicate_column THEN NULL;
-                END $$;
-            """)
-            conn.commit()
-            # Create Index on recipient and receiver columns for optimized search
+            # Create indexes
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_emails_recipient ON emails(recipient);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_emails_receiver ON emails(receiver);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_unified_emails_recipient ON unified_emails(recipient);")
@@ -178,13 +169,9 @@ def init_db():
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_salesmaster_client_companyname ON salesmaster(client_companyname);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_salesmaster_salesperson_email ON salesmaster(salesperson_email);")
             conn.commit()
-
-            # Run one-time startup migration of existing salesmaster data to registry
-            migrate_existing_salesmaster_data(conn)
-
-            logger.info("PostgreSQL database tables verified/created successfully.")
+            logger.info("Auto-migrations completed successfully.")
     except Exception as e:
-        logger.error(f"Failed to initialize PostgreSQL schema: {e}")
+        logger.error(f"Auto-migration failed: {e}")
     finally:
         if conn:
             conn.close()
@@ -287,6 +274,17 @@ def get_db_connection():
     )
 
 
+def get_ragnarok_db_connection():
+    """Return connection to the 'ragnarok' database directly."""
+    return psycopg2.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        dbname="ragnarok"
+    )
+
+
 def _guess_mime(filename: str) -> str:
     """Guess MIME type from filename extension."""
     import mimetypes
@@ -354,54 +352,71 @@ def parse_sender(sender_str: str) -> tuple[str, str, str]:
 
 
 def save_email_to_db(email_data: dict, attachment_bytes: dict[str, bytes], nas_path: str) -> int:
-    """Save email and binary attachment data directly into PostgreSQL.
+    """Save email into ragnarok core tables + supplementary tables (salesmaster, unified_emails, registry).
     
-    Also populates the salesmaster and salesmaster_attachments tables.
-    Returns the email DB ID or -1 on failure.
+    Returns the ragnarok email_table_id or -1 on failure.
     """
+    import base64
+    import json
+
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
-            # Insert email metadata and body
-            cursor.execute(
-                """
-                INSERT INTO emails (message_id, sender, subject, received_at, body, nas_backup_path, recipient, receiver)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (message_id) DO UPDATE 
-                SET nas_backup_path = EXCLUDED.nas_backup_path,
-                    recipient = EXCLUDED.recipient,
-                    receiver = EXCLUDED.receiver
+            # Parse sender info
+            client_email, client_name, client_companyname = parse_sender(email_data.get("from", ""))
+            salesperson_email = email_data.get("recipient", "") or email_data.get("receiver", "") or ""
+            day_date, time_str = parse_date_time(email_data.get("date", ""))
+            mail_body_txt = email_data.get("body", "")
+
+            # ── 1. Ragnarok core tables: clients → users → emails → documents ──
+            rag_c_name = client_companyname or client_name or "Unknown Client"
+            cursor.execute("""
+                INSERT INTO clients (client_name) VALUES (%s)
+                ON CONFLICT (client_name) DO UPDATE SET client_name = EXCLUDED.client_name
                 RETURNING id;
-                """,
-                (
-                    email_data.get("id"),
-                    email_data.get("from"),
-                    email_data.get("subject"),
-                    email_data.get("date"),
-                    email_data.get("body"),
-                    nas_path,
-                    email_data.get("recipient"),
-                    email_data.get("recipient")
-                )
-            )
-            email_id = cursor.fetchone()[0]
+            """, (rag_c_name,))
+            rag_client_id = cursor.fetchone()[0]
+            logger.info(f"[ragnarok] Client upserted: id={rag_client_id}, name={rag_c_name}")
 
-            # Clear existing attachments if any to handle retries/updates cleanly
-            cursor.execute("DELETE FROM attachments WHERE email_id = %s", (email_id,))
+            if client_email:
+                cursor.execute("""
+                    INSERT INTO client_emails (client_id, email) VALUES (%s, %s)
+                    ON CONFLICT (email) DO NOTHING;
+                """, (rag_client_id, client_email))
+                logger.info(f"[ragnarok] Client email upserted: {client_email}")
 
-            # Insert attachments with binary content (BYTEA)
+            rag_u_mail = client_email or f"{client_name or 'user'}@unknown.com"
+            rag_u_name = client_name or rag_u_mail.split('@')[0]
+            cursor.execute("""
+                INSERT INTO users (u_name, u_mail) VALUES (%s, %s)
+                ON CONFLICT (u_mail) DO UPDATE SET u_name = EXCLUDED.u_name
+                RETURNING uid;
+            """, (rag_u_name, rag_u_mail))
+            rag_user_id = cursor.fetchone()[0]
+            logger.info(f"[ragnarok] User upserted: uid={rag_user_id}, name={rag_u_name}")
+
+            cursor.execute("""
+                INSERT INTO emails (client_id, user_id, email_body_text, signature)
+                VALUES (%s, %s, %s, %s)
+                RETURNING email_table_id;
+            """, (rag_client_id, rag_user_id, mail_body_txt or "", ""))
+            ragnarok_email_table_id = cursor.fetchone()[0]
+            logger.info(f"[ragnarok] Email inserted: email_table_id={ragnarok_email_table_id}")
+
+            doc_count = 0
             for filename, data in attachment_bytes.items():
+                ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "bin"
                 cursor.execute(
                     """
-                    INSERT INTO attachments (email_id, filename, content_type, size, content)
-                    VALUES (%s, %s, %s, %s, %s)
+                    INSERT INTO documents (email_table_id, document_blob, document_type, document_name, is_valid)
+                    VALUES (%s, %s, %s, %s, %s);
                     """,
-                    (email_id, filename, _guess_mime(filename), len(data), psycopg2.Binary(data))
+                    (ragnarok_email_table_id, psycopg2.Binary(data), ext, filename, True)
                 )
+                doc_count += 1
+            logger.info(f"[ragnarok] {doc_count} document(s) inserted for email_table_id={ragnarok_email_table_id}")
 
-            # Serialize attachments as base64 for unified_emails table
-            import base64
-            import json
+            # ── 2. Unified emails (supplementary) ──
             serialized_attachments = []
             for filename, data in attachment_bytes.items():
                 mime = _guess_mime(filename)
@@ -412,8 +427,6 @@ def save_email_to_db(email_data: dict, attachment_bytes: dict[str, bytes], nas_p
                     "size": len(data),
                     "content_base64": b64_content
                 })
-            
-            # Save into unified_emails
             cursor.execute(
                 """
                 INSERT INTO unified_emails (message_id, sender, recipient, receiver, subject, body, received_at, nas_backup_path, attachments)
@@ -437,30 +450,19 @@ def save_email_to_db(email_data: dict, attachment_bytes: dict[str, bytes], nas_p
                 )
             )
 
-            # Save into salesmaster and salesmaster_attachments
-            client_email, client_name, client_companyname = parse_sender(email_data.get("from", ""))
-            salesperson_email = email_data.get("recipient", "") or email_data.get("receiver", "") or ""
-            day_date, time_str = parse_date_time(email_data.get("date", ""))
-            
-            mail_body_txt = email_data.get("body", "")
-            mail_body_json_obj = {
+            # ── 3. Salesmaster (supplementary) ──
+            mail_body_json_str = json.dumps({
                 "message_id": email_data.get("id"),
                 "sender": email_data.get("from"),
                 "recipient": email_data.get("recipient"),
                 "subject": email_data.get("subject"),
                 "date": email_data.get("date"),
                 "body": email_data.get("body")
-            }
-            mail_body_json_str = json.dumps(mail_body_json_obj)
-            
-            salesmaster_attachments_meta = []
-            for filename, data in attachment_bytes.items():
-                salesmaster_attachments_meta.append({
-                    "filename": filename,
-                    "size": len(data),
-                    "content_type": _guess_mime(filename)
-                })
-                
+            })
+            salesmaster_attachments_meta = [
+                {"filename": fn, "size": len(d), "content_type": _guess_mime(fn)}
+                for fn, d in attachment_bytes.items()
+            ]
             cursor.execute(
                 """
                 INSERT INTO salesmaster (
@@ -499,9 +501,7 @@ def save_email_to_db(email_data: dict, attachment_bytes: dict[str, bytes], nas_p
                 )
             )
             sales_email_id = cursor.fetchone()[0]
-            
             cursor.execute("DELETE FROM salesmaster_attachments WHERE sales_email_id = %s", (sales_email_id,))
-            
             for filename, data in attachment_bytes.items():
                 cursor.execute(
                     """
@@ -511,41 +511,28 @@ def save_email_to_db(email_data: dict, attachment_bytes: dict[str, bytes], nas_p
                     (sales_email_id, filename, _guess_mime(filename), len(data), psycopg2.Binary(data))
                 )
 
-            # Save into normalized registry tables (for developer APIs)
+            # ── 4. Registry tables (for developer APIs) ──
             c_name = client_companyname or client_name or "Unknown Client"
-            cursor.execute(
-                """
+            cursor.execute("""
                 INSERT INTO clients_registry (client_name) VALUES (%s)
                 ON CONFLICT (client_name) DO UPDATE SET client_name = EXCLUDED.client_name
                 RETURNING id;
-                """,
-                (c_name,)
-            )
+            """, (c_name,))
             reg_client_id = cursor.fetchone()[0]
-            
             if client_email:
-                cursor.execute(
-                    """
+                cursor.execute("""
                     INSERT INTO client_emails_registry (client_id, email) VALUES (%s, %s)
                     ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email;
-                    """,
-                    (reg_client_id, client_email)
-                )
-                
+                """, (reg_client_id, client_email))
             u_mail = client_email or f"{client_name or 'user'}@unknown.com"
             u_name = client_name or u_mail.split('@')[0]
-            cursor.execute(
-                """
+            cursor.execute("""
                 INSERT INTO users_registry (client_id, u_name, u_mail) VALUES (%s, %s, %s)
                 ON CONFLICT (u_mail) DO UPDATE SET u_name = EXCLUDED.u_name
                 RETURNING uid;
-                """,
-                (reg_client_id, u_name, u_mail)
-            )
+            """, (reg_client_id, u_name, u_mail))
             reg_user_id = cursor.fetchone()[0]
-            
-            cursor.execute(
-                """
+            cursor.execute("""
                 INSERT INTO emails_registry (client_id, user_id, email_body_text, signature, message_id)
                 VALUES (%s, %s, %s, %s, %s)
                 ON CONFLICT (message_id) DO UPDATE SET
@@ -554,11 +541,8 @@ def save_email_to_db(email_data: dict, attachment_bytes: dict[str, bytes], nas_p
                     email_body_text = EXCLUDED.email_body_text,
                     signature = EXCLUDED.signature
                 RETURNING email_table_id;
-                """,
-                (reg_client_id, reg_user_id, mail_body_txt, "", email_data.get("id"))
-            )
+            """, (reg_client_id, reg_user_id, mail_body_txt, "", email_data.get("id")))
             reg_email_id = cursor.fetchone()[0]
-            
             cursor.execute("DELETE FROM documents_registry WHERE email_table_id = %s", (reg_email_id,))
             for filename, data in attachment_bytes.items():
                 cursor.execute(
@@ -570,11 +554,12 @@ def save_email_to_db(email_data: dict, attachment_bytes: dict[str, bytes], nas_p
                 )
 
             conn.commit()
-            logger.info(f"Successfully saved email and attachments to salesmaster tables (DB ID: {email_id}, Registry ID: {reg_email_id})")
-            return reg_email_id
+            logger.info(f"[save_email_to_db] Complete: ragnarok_id={ragnarok_email_table_id}, registry_id={reg_email_id}, salesmaster_id={sales_email_id}")
+            return ragnarok_email_table_id
     except Exception as e:
         conn.rollback()
         logger.error(f"Failed to save email/attachments to DB: {e}")
         return -1
     finally:
         conn.close()
+
